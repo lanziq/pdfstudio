@@ -561,15 +561,27 @@
             const styleMeta = styles[item.fontName] || {};
             const fontKey = `${item.fontName || ""} ${styleMeta.fontFamily || ""}`.toLowerCase();
             const isSerif = fontKey.includes("times") || fontKey.includes("serif") || fontKey.includes("georgia") || fontKey.includes("garamond") || fontKey.includes("palatino") || fontKey.includes("cambria") || fontKey.includes("cmr");
-            const isBold = fontKey.includes("bold") || fontKey.includes("black") || fontKey.includes("heavy") || fontKey.includes("semibold");
-            const isItalic = fontKey.includes("italic") || fontKey.includes("oblique");
+            const weightNum = parseInt(styleMeta.fontWeight, 10);
+            const isBold =
+              fontKey.includes("bold") ||
+              fontKey.includes("black") ||
+              fontKey.includes("heavy") ||
+              fontKey.includes("semibold") ||
+              fontKey.includes("demibold") ||
+              /(?:^|[^a-z])(bd|b)(?:[^a-z]|$)/.test(fontKey) ||
+              (!isNaN(weightNum) && weightNum >= 600);
+            const isItalic =
+              fontKey.includes("italic") ||
+              fontKey.includes("oblique") ||
+              !!styleMeta.italic;
 
             let bgColor = "#ffffff";
             try {
-              const sx = Math.max(0, Math.min(bgCanvas.width - 1, Math.round(left + Math.min(4, itemWidth * 0.25))));
+              const sx = Math.max(0, Math.min(bgCanvas.width - 1, Math.round(left + Math.min(6, itemWidth * 0.35))));
               const sy = Math.max(0, Math.min(bgCanvas.height - 1, Math.round(top - 2)));
               const px = bgCanvas.getContext("2d").getImageData(sx, sy, 1, 1).data;
-              if (px[3] > 200) {
+              const luma = 0.299 * px[0] + 0.587 * px[1] + 0.114 * px[2];
+              if (px[3] > 200 && luma > 165) {
                 bgColor = `rgb(${px[0]}, ${px[1]}, ${px[2]})`;
               }
             } catch (_) {}
@@ -614,6 +626,9 @@
               prev.bottom = Math.max(prev.bottom, it.bottom);
               prev.fontHeight = Math.max(prev.fontHeight, it.fontHeight);
               prev.fontSize = Math.max(prev.fontSize, it.fontSize);
+              prev.isBold = prev.isBold || it.isBold;
+              prev.isItalic = prev.isItalic || it.isItalic;
+              prev.isSerif = prev.isSerif || it.isSerif;
             } else {
               mergedLines.push({ ...it });
             }
@@ -754,16 +769,18 @@
       const W = fgCanvas.width;
       const H = fgCanvas.height;
       const pxFontSize = Math.max(9, Math.round((box.fontSize || 12) * (W / 595)));
-      const boxLeft = Math.max(0, box.x * W - 3);
-      const boxTop = Math.max(0, box.y * H - 2);
-      const boxWidth = Math.min(W - boxLeft, Math.max(90, box.w * W + 24));
-      const boxHeight = Math.max(pxFontSize * 1.45, box.h * H + 6);
+      const boxLeft = Math.max(0, Math.round(box.x * W) - 1);
+      const boxTop = Math.max(0, Math.round(box.y * H) - 1);
+      const boxWidth = Math.min(W - boxLeft, Math.max(40, Math.round(box.w * W) + 12));
+      const boxHeight = Math.max(Math.round(pxFontSize * 1.35), Math.round(box.h * H) + 4);
 
       ta.style.left = `${boxLeft}px`;
       ta.style.top = `${boxTop}px`;
       ta.style.width = `${boxWidth}px`;
       ta.style.minHeight = `${boxHeight}px`;
       ta.style.height = `${boxHeight}px`;
+      ta.style.padding = "0px 1px";
+      ta.style.textAlign = "left";
       ta.style.fontFamily = box.isSerif ? '"Times New Roman", Times, Georgia, serif' : 'Helvetica, Arial, sans-serif';
       ta.style.fontSize = `${pxFontSize}px`;
       ta.style.fontWeight = box.isBold ? "bold" : "normal";
