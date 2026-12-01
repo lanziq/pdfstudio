@@ -1,0 +1,1311 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#0f172a" />
+  <title>PDFForge Studio — Local Private PDF Merge, Split, Organize & Edit</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background-color: #090d16;
+      color: #e2e8f0;
+    }
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+    canvas.annot-canvas { touch-action: none; }
+  </style>
+</head>
+<body class="min-h-screen antialiased selection:bg-indigo-500/30">
+  <div id="app"></div>
+
+  <script>
+    if (window.pdfjsLib) {
+      pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+    }
+
+    const state = {
+      activeTab: "organize", // organize | merge | split | edit | convert
+      toast: "",
+      busy: false,
+      busyMsg: "",
+
+      // Organize & Pages Workspace (Master PDF)
+      masterDoc: null, // { name, bytes, pageCount, pages: [{ origIndex, rotation, deleted, selected, thumbUrl }] }
+
+      // Merge Queue
+      mergeList: [], // [{ id, name, bytes, pageCount, rangeStr }]
+
+      // Split Tool
+      splitDoc: null, // { name, bytes, pageCount }
+      splitMode: "ranges", // ranges | each | fixed
+      splitRanges: "1-2, 3-5",
+      splitFixedSize: 1,
+
+      // Edit / Annotate / Stamp / Watermark
+      editDoc: null, // { name, bytes, pageCount }
+      editPageNum: 1,
+      editTool: "text", // text | draw | highlight | rect | whiteout | signature
+      editColor: "#ef4444",
+      editFontSize: 16,
+      editStrokeWidth: 3,
+      editTextInput: "APPROVED",
+      annotations: {}, // { [pageNum]: [ { type, x, y, w, h, color, text, fontSize, points, strokeWidth, imgData } ] }
+      watermarkText: "",
+      watermarkOpacity: 0.25,
+      addPageNumbers: false,
+      pageNumPosition: "bottom-right",
+      sigModalOpen: false,
+
+      // Images <-> PDF
+      imgList: [], // [{ id, name, dataUrl, type }]
+      exportImgDoc: null, // { name, bytes, pageCount }
+      exportImgScale: 2.0,
+      exportImgFormat: "image/png"
+    };
+
+    function notify(msg) {
+      state.toast = msg;
+      render();
+      setTimeout(() => {
+        if (state.toast === msg) {
+          state.toast = "";
+          render();
+        }
+      }, 3000);
+    }
+
+    function setBusy(flag, msg = "Processing PDF...") {
+      state.busy = flag;
+      state.busyMsg = msg;
+      render();
+    }
+
+    function esc(s) {
+      return String(s || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function downloadBytes(bytes, filename, mime = "application/pdf") {
+      const blob = new Blob([bytes], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+    }
+
+    function parsePageRanges(rangeStr, maxPages) {
+      const result = [];
+      const parts = String(rangeStr || "").split(",").map(s => s.trim()).filter(Boolean);
+      for (const p of parts) {
+        if (p.includes("-")) {
+          const [aRaw, bRaw] = p.split("-").map(x => parseInt(x.trim(), 10));
+          if (!isNaN(aRaw) && !isNaN(bRaw)) {
+            const start = Math.max(1, Math.min(aRaw, bRaw));
+            const end = Math.min(maxPages, Math.max(aRaw, bRaw));
+            for (let i = start; i <= end; i++) result.push(i - 1);
+          }
+        } else {
+          const single = parseInt(p, 10);
+          if (!isNaN(single) && single >= 1 && single <= maxPages) {
+            result.push(single - 1);
+          }
+        }
+      }
+      return result;
+    }
+
+    async function renderThumbnails(bytes, maxPreview = 60) {
+      const loadingTask = pdfjsLib.getDocument({ data: bytes.slice(0) });
+      const pdf = await loadingTask.promise;
+      const count = pdf.numPages;
+      const pages = [];
+      for (let i = 1; i <= count; i++) {
+        let thumbUrl = "";
+        if (i <= maxPreview) {
+          const page = await pdf.getPage(i);
+          const vp = page.getViewport({ scale: 0.35 });
+          const canvas = document.createElement("canvas");
+          canvas.width = vp.width;
+          canvas.height = vp.height;
+          const ctx = canvas.getContext("2d");
+          await page.render({ canvasContext: ctx, viewport: vp }).promise;
+          thumbUrl = canvas.toDataURL("image/jpeg", 0.72);
+        }
+        pages.push({
+          origIndex: i - 1,
+          rotation: 0,
+          deleted: false,
+          selected: false,
+          thumbUrl
+        });
+      }
+      return { pageCount: count, pages };
+    }
+
+    // ================= ORGANIZE / ROTATE / EXTRACT / DELETE =================
+    window.loadMasterPdf = async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      setBusy(true, "Loading pages & rendering thumbnails...");
+      try {
+        const buf = await file.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        const { pageCount, pages } = await renderThumbnails(bytes);
+        state.masterDoc = { name: file.name, bytes, pageCount, pages };
+        notify(`Loaded ${file.name} (${pageCount} pages)`);
+      } catch (err) {
+        notify("Error reading PDF: " + err.message);
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    window.rotatePage = (idx, deg) => {
+      if (!state.masterDoc) return;
+      const p = state.masterDoc.pages[idx];
+      p.rotation = (p.rotation + deg + 360) % 360;
+      render();
+    };
+
+    window.rotateAllPages = (deg) => {
+      if (!state.masterDoc) return;
+      state.masterDoc.pages.forEach(p => {
+        if (!p.deleted) p.rotation = (p.rotation + deg + 360) % 360;
+      });
+      render();
+    };
+
+    window.movePage = (idx, dir) => {
+      if (!state.masterDoc) return;
+      const arr = state.masterDoc.pages;
+      const target = idx + dir;
+      if (target < 0 || target >= arr.length) return;
+      const tmp = arr[idx];
+      arr[idx] = arr[target];
+      arr[target] = tmp;
+      render();
+    };
+
+    window.toggleDeletePage = (idx) => {
+      if (!state.masterDoc) return;
+      state.masterDoc.pages[idx].deleted = !state.masterDoc.pages[idx].deleted;
+      render();
+    };
+
+    window.toggleSelectPage = (idx) => {
+      if (!state.masterDoc) return;
+      state.masterDoc.pages[idx].selected = !state.masterDoc.pages[idx].selected;
+      render();
+    };
+
+    window.duplicatePage = (idx) => {
+      if (!state.masterDoc) return;
+      const copy = { ...state.masterDoc.pages[idx], selected: false };
+      state.masterDoc.pages.splice(idx + 1, 0, copy);
+      notify("Duplicated page");
+      render();
+    };
+
+    window.insertBlankPage = async () => {
+      if (!state.masterDoc) return;
+      setBusy(true, "Inserting blank page...");
+      try {
+        const { PDFDocument } = PDFLib;
+        const doc = await PDFDocument.load(state.masterDoc.bytes);
+        doc.addPage([595.28, 841.89]); // A4
+        const newBytes = await doc.save();
+        const newIdx = doc.getPageCount() - 1;
+        state.masterDoc.bytes = newBytes;
+        state.masterDoc.pageCount = doc.getPageCount();
+        state.masterDoc.pages.push({
+          origIndex: newIdx,
+          rotation: 0,
+          deleted: false,
+          selected: false,
+          thumbUrl: ""
+        });
+        notify("Added blank A4 page at end");
+      } catch (err) {
+        notify("Failed: " + err.message);
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    window.exportOrganizedPdf = async (selectedOnly = false) => {
+      if (!state.masterDoc) return;
+      const activePages = state.masterDoc.pages.filter(p => !p.deleted && (!selectedOnly || p.selected));
+      if (!activePages.length) return notify(selectedOnly ? "Select at least 1 page first" : "No active pages left to export");
+
+      setBusy(true, "Building PDF...");
+      try {
+        const { PDFDocument, degrees } = PDFLib;
+        const srcDoc = await PDFDocument.load(state.masterDoc.bytes);
+        const outDoc = await PDFDocument.create();
+        const indices = activePages.map(p => p.origIndex);
+        const copied = await outDoc.copyPages(srcDoc, indices);
+
+        copied.forEach((page, i) => {
+          const existingRot = page.getRotation().angle || 0;
+          page.setRotation(degrees((existingRot + activePages[i].rotation) % 360));
+          outDoc.addPage(page);
+        });
+
+        const outBytes = await outDoc.save();
+        const base = state.masterDoc.name.replace(/\.pdf$/i, "");
+        downloadBytes(outBytes, `${base}_${selectedOnly ? "extracted" : "edited"}.pdf`);
+        notify(`Downloaded ${activePages.length}-page PDF!`);
+      } catch (err) {
+        notify("Export failed: " + err.message);
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    // ================= MERGE MULTIPLE PDFs =================
+    window.addFilesToMerge = async (e) => {
+      const files = Array.from(e.target.files || []);
+      if (!files.length) return;
+      setBusy(true, `Loading ${files.length} PDF(s)...`);
+      try {
+        const { PDFDocument } = PDFLib;
+        for (const f of files) {
+          const bytes = new Uint8Array(await f.arrayBuffer());
+          const doc = await PDFDocument.load(bytes);
+          const count = doc.getPageCount();
+          state.mergeList.push({
+            id: "m_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6),
+            name: f.name,
+            bytes,
+            pageCount: count,
+            rangeStr: `1-${count}`
+          });
+        }
+        notify(`Added ${files.length} PDF(s) to merge queue`);
+      } catch (err) {
+        notify("Error loading file: " + err.message);
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    window.moveMergeItem = (idx, dir) => {
+      const target = idx + dir;
+      if (target < 0 || target >= state.mergeList.length) return;
+      const tmp = state.mergeList[idx];
+      state.mergeList[idx] = state.mergeList[target];
+      state.mergeList[target] = tmp;
+      render();
+    };
+
+    window.executeMerge = async () => {
+      if (state.mergeList.length < 1) return notify("Add at least 1 PDF to merge");
+      setBusy(true, "Merging PDFs...");
+      try {
+        const { PDFDocument } = PDFLib;
+        const merged = await PDFDocument.create();
+        let totalAdded = 0;
+
+        for (const item of state.mergeList) {
+          const src = await PDFDocument.load(item.bytes);
+          const indices = parsePageRanges(item.rangeStr, item.pageCount);
+          const valid = indices.length ? indices : Array.from({ length: item.pageCount }, (_, i) => i);
+          const copied = await merged.copyPages(src, valid);
+          copied.forEach(p => merged.addPage(p));
+          totalAdded += copied.length;
+        }
+
+        const outBytes = await merged.save();
+        downloadBytes(outBytes, `Merged_${totalAdded}pages_${new Date().toISOString().slice(0, 10)}.pdf`);
+        notify(`Merged ${totalAdded} pages into 1 PDF!`);
+      } catch (err) {
+        notify("Merge failed: " + err.message);
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    // ================= SPLIT PDF =================
+    window.loadSplitPdf = async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      setBusy(true, "Reading PDF...");
+      try {
+        const { PDFDocument } = PDFLib;
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const doc = await PDFDocument.load(bytes);
+        const pageCount = doc.getPageCount();
+        state.splitDoc = { name: file.name, bytes, pageCount };
+        state.splitRanges = pageCount > 1 ? `1-${Math.ceil(pageCount / 2)}, ${Math.ceil(pageCount / 2) + 1}-${pageCount}` : "1";
+        notify(`Loaded ${file.name} (${pageCount} pages)`);
+      } catch (err) {
+        notify("Error: " + err.message);
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    window.executeSplit = async () => {
+      if (!state.splitDoc) return;
+      setBusy(true, "Splitting PDF & packaging ZIP...");
+      try {
+        const { PDFDocument } = PDFLib;
+        const src = await PDFDocument.load(state.splitDoc.bytes);
+        const base = state.splitDoc.name.replace(/\.pdf$/i, "");
+        const groups = [];
+
+        if (state.splitMode === "each") {
+          for (let i = 0; i < state.splitDoc.pageCount; i++) {
+            groups.push({ label: `page_${i + 1}`, indices: [i] });
+          }
+        } else if (state.splitMode === "fixed") {
+          const step = Math.max(1, parseInt(state.splitFixedSize, 10) || 1);
+          for (let i = 0; i < state.splitDoc.pageCount; i += step) {
+            const end = Math.min(state.splitDoc.pageCount, i + step);
+            const idxs = [];
+            for (let k = i; k < end; k++) idxs.push(k);
+            groups.push({ label: `pages_${i + 1}-${end}`, indices: idxs });
+          }
+        } else {
+          const parts = state.splitRanges.split(",").map(s => s.trim()).filter(Boolean);
+          parts.forEach((part, idx) => {
+            const idxs = parsePageRanges(part, state.splitDoc.pageCount);
+            if (idxs.length) {
+              groups.push({ label: `part${idx + 1}_p${part.replace(/[^0-9\-]/g, "")}`, indices: idxs });
+            }
+          });
+        }
+
+        if (!groups.length) {
+          setBusy(false);
+          return notify("No valid page ranges specified");
+        }
+
+        if (groups.length === 1) {
+          const out = await PDFDocument.create();
+          const copied = await out.copyPages(src, groups[0].indices);
+          copied.forEach(p => out.addPage(p));
+          downloadBytes(await out.save(), `${base}_${groups[0].label}.pdf`);
+          notify("Downloaded split PDF!");
+        } else {
+          const zip = new JSZip();
+          for (const g of groups) {
+            const out = await PDFDocument.create();
+            const copied = await out.copyPages(src, g.indices);
+            copied.forEach(p => out.addPage(p));
+            zip.file(`${base}_${g.label}.pdf`, await out.save());
+          }
+          const zipBlob = await zip.generateAsync({ type: "uint8array" });
+          downloadBytes(zipBlob, `${base}_split_${groups.length}_files.zip`, "application/zip");
+          notify(`Downloaded ZIP with ${groups.length} split PDFs!`);
+        }
+      } catch (err) {
+        notify("Split failed: " + err.message);
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    // ================= EDIT / ANNOTATE / STAMP / WATERMARK =================
+    window.loadEditPdf = async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      setBusy(true, "Loading PDF editor...");
+      try {
+        const { PDFDocument } = PDFLib;
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const doc = await PDFDocument.load(bytes);
+        state.editDoc = { name: file.name, bytes, pageCount: doc.getPageCount() };
+        state.editPageNum = 1;
+        state.annotations = {};
+        notify(`Loaded ${file.name} for editing`);
+        setBusy(false);
+        setTimeout(renderEditCanvas, 50);
+      } catch (err) {
+        setBusy(false);
+        notify("Error: " + err.message);
+      }
+    };
+
+    let isDrawing = false;
+    let currentStroke = null;
+    let dragStart = null;
+
+    async function renderEditCanvas() {
+      if (!state.editDoc || state.activeTab !== "edit") return;
+      const bgCanvas = document.getElementById("pdfBgCanvas");
+      const fgCanvas = document.getElementById("pdfFgCanvas");
+      if (!bgCanvas || !fgCanvas) return;
+
+      const pdf = await pdfjsLib.getDocument({ data: state.editDoc.bytes.slice(0) }).promise;
+      const page = await pdf.getPage(state.editPageNum);
+      const containerWidth = Math.min(760, bgCanvas.parentElement?.clientWidth || 680);
+      const unscaled = page.getViewport({ scale: 1 });
+      const scale = containerWidth / unscaled.width;
+      const viewport = page.getViewport({ scale });
+
+      bgCanvas.width = viewport.width;
+      bgCanvas.height = viewport.height;
+      fgCanvas.width = viewport.width;
+      fgCanvas.height = viewport.height;
+
+      const bgCtx = bgCanvas.getContext("2d");
+      await page.render({ canvasContext: bgCtx, viewport }).promise;
+      redrawAnnotationsOverlay();
+    }
+
+    function redrawAnnotationsOverlay() {
+      const fgCanvas = document.getElementById("pdfFgCanvas");
+      if (!fgCanvas) return;
+      const ctx = fgCanvas.getContext("2d");
+      const W = fgCanvas.width;
+      const H = fgCanvas.height;
+      ctx.clearRect(0, 0, W, H);
+
+      const list = state.annotations[state.editPageNum] || [];
+      for (const a of list) {
+        if (a.type === "text") {
+          ctx.font = `bold ${Math.round(a.fontSize * (W / 595))}px Helvetica, Arial, sans-serif`;
+          ctx.fillStyle = a.color;
+          ctx.fillText(a.text, a.x * W, a.y * H);
+        } else if (a.type === "highlight") {
+          ctx.fillStyle = "rgba(250, 204, 21, 0.38)";
+          ctx.fillRect(a.x * W, a.y * H, a.w * W, a.h * H);
+        } else if (a.type === "whiteout") {
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(a.x * W, a.y * H, a.w * W, a.h * H);
+          ctx.strokeStyle = "#cbd5e1";
+          ctx.lineWidth = 1;
+          ctx.strokeRect(a.x * W, a.y * H, a.w * W, a.h * H);
+        } else if (a.type === "rect") {
+          ctx.strokeStyle = a.color;
+          ctx.lineWidth = a.strokeWidth || 2;
+          ctx.strokeRect(a.x * W, a.y * H, a.w * W, a.h * H);
+        } else if (a.type === "draw" && a.points?.length > 1) {
+          ctx.strokeStyle = a.color;
+          ctx.lineWidth = a.strokeWidth || 3;
+          ctx.lineCap = "round";
+          ctx.lineJoin = "round";
+          ctx.beginPath();
+          ctx.moveTo(a.points[0].x * W, a.points[0].y * H);
+          for (let i = 1; i < a.points.length; i++) {
+            ctx.lineTo(a.points[i].x * W, a.points[i].y * H);
+          }
+          ctx.stroke();
+        } else if (a.type === "signature" && a._imgObj) {
+          ctx.drawImage(a._imgObj, a.x * W, a.y * H, a.w * W, a.h * H);
+        }
+      }
+    }
+
+    function getCanvasRelPos(e, canvas) {
+      const rect = canvas.getBoundingClientRect();
+      const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+      const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+      return {
+        x: Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)),
+        y: Math.max(0, Math.min(1, (clientY - rect.top) / rect.height))
+      };
+    }
+
+    window.onAnnotDown = (e) => {
+      const canvas = document.getElementById("pdfFgCanvas");
+      if (!canvas) return;
+      const pos = getCanvasRelPos(e, canvas);
+      if (!state.annotations[state.editPageNum]) state.annotations[state.editPageNum] = [];
+
+      if (state.editTool === "text") {
+        const txt = state.editTextInput.trim() || "TEXT";
+        state.annotations[state.editPageNum].push({
+          type: "text",
+          x: pos.x,
+          y: pos.y,
+          text: txt,
+          color: state.editColor,
+          fontSize: state.editFontSize
+        });
+        redrawAnnotationsOverlay();
+        return;
+      }
+
+      isDrawing = true;
+      dragStart = pos;
+      if (state.editTool === "draw") {
+        currentStroke = {
+          type: "draw",
+          color: state.editColor,
+          strokeWidth: state.editStrokeWidth,
+          points: [pos]
+        };
+        state.annotations[state.editPageNum].push(currentStroke);
+      } else if (["highlight", "rect", "whiteout"].includes(state.editTool)) {
+        currentStroke = {
+          type: state.editTool,
+          x: pos.x,
+          y: pos.y,
+          w: 0.01,
+          h: 0.01,
+          color: state.editColor,
+          strokeWidth: state.editStrokeWidth
+        };
+        state.annotations[state.editPageNum].push(currentStroke);
+      }
+    };
+
+    window.onAnnotMove = (e) => {
+      if (!isDrawing || !currentStroke) return;
+      const canvas = document.getElementById("pdfFgCanvas");
+      if (!canvas) return;
+      const pos = getCanvasRelPos(e, canvas);
+
+      if (currentStroke.type === "draw") {
+        currentStroke.points.push(pos);
+      } else {
+        currentStroke.x = Math.min(dragStart.x, pos.x);
+        currentStroke.y = Math.min(dragStart.y, pos.y);
+        currentStroke.w = Math.abs(pos.x - dragStart.x);
+        currentStroke.h = Math.abs(pos.y - dragStart.y);
+      }
+      redrawAnnotationsOverlay();
+    };
+
+    window.onAnnotUp = () => {
+      isDrawing = false;
+      currentStroke = null;
+      dragStart = null;
+    };
+
+    window.undoAnnotation = () => {
+      const list = state.annotations[state.editPageNum];
+      if (list && list.length) {
+        list.pop();
+        redrawAnnotationsOverlay();
+      }
+    };
+
+    window.applyStampPreset = (label, color) => {
+      if (!state.editDoc) return;
+      if (!state.annotations[state.editPageNum]) state.annotations[state.editPageNum] = [];
+      state.annotations[state.editPageNum].push({
+        type: "rect",
+        x: 0.62,
+        y: 0.06,
+        w: 0.30,
+        h: 0.07,
+        color,
+        strokeWidth: 3
+      });
+      state.annotations[state.editPageNum].push({
+        type: "text",
+        x: 0.64,
+        y: 0.105,
+        text: label,
+        color,
+        fontSize: 15
+      });
+      redrawAnnotationsOverlay();
+      notify(`Stamped "${label}" on Page ${state.editPageNum}`);
+    };
+
+    // Signature Pad
+    let sigDrawing = false;
+    window.initSigPad = () => {
+      const c = document.getElementById("sigCanvas");
+      if (!c) return;
+      const ctx = c.getContext("2d");
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, c.width, c.height);
+    };
+
+    window.sigDown = (e) => {
+      const c = document.getElementById("sigCanvas");
+      if (!c) return;
+      sigDrawing = true;
+      const p = getCanvasRelPos(e, c);
+      const ctx = c.getContext("2d");
+      ctx.strokeStyle = "#0f172a";
+      ctx.lineWidth = 3;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(p.x * c.width, p.y * c.height);
+    };
+
+    window.sigMove = (e) => {
+      if (!sigDrawing) return;
+      const c = document.getElementById("sigCanvas");
+      if (!c) return;
+      const p = getCanvasRelPos(e, c);
+      const ctx = c.getContext("2d");
+      ctx.lineTo(p.x * c.width, p.y * c.height);
+      ctx.stroke();
+    };
+
+    window.sigUp = () => { sigDrawing = false; };
+
+    window.placeSignatureOnPage = () => {
+      const c = document.getElementById("sigCanvas");
+      if (!c || !state.editDoc) return;
+      // Make white background transparent
+      const ctx = c.getContext("2d");
+      const imgData = ctx.getImageData(0, 0, c.width, c.height);
+      const d = imgData.data;
+      for (let i = 0; i < d.length; i += 4) {
+        if (d[i] > 240 && d[i + 1] > 240 && d[i + 2] > 240) d[i + 3] = 0;
+      }
+      ctx.putImageData(imgData, 0, 0);
+      const dataUrl = c.toDataURL("image/png");
+      const imgObj = new Image();
+      imgObj.onload = () => {
+        if (!state.annotations[state.editPageNum]) state.annotations[state.editPageNum] = [];
+        state.annotations[state.editPageNum].push({
+          type: "signature",
+          x: 0.58,
+          y: 0.78,
+          w: 0.28,
+          h: 0.11,
+          imgData: dataUrl,
+          _imgObj: imgObj
+        });
+        state.sigModalOpen = false;
+        render();
+        setTimeout(renderEditCanvas, 40);
+        notify("Signature placed at bottom-right of page");
+      };
+      imgObj.src = dataUrl;
+    };
+
+    function hexToRgb(hex) {
+      const m = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex || "#ef4444");
+      return m ? { r: parseInt(m[1], 16) / 255, g: parseInt(m[2], 16) / 255, b: parseInt(m[3], 16) / 255 } : { r: 0.9, g: 0.2, b: 0.2 };
+    }
+
+    window.exportEditedPdf = async () => {
+      if (!state.editDoc) return;
+      setBusy(true, "Baking annotations, watermarks & page numbers into PDF...");
+      try {
+        const { PDFDocument, rgb, StandardFonts, degrees } = PDFLib;
+        const pdfDoc = await PDFDocument.load(state.editDoc.bytes);
+        const font = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+        const pages = pdfDoc.getPages();
+
+        for (let pIdx = 0; pIdx < pages.length; pIdx++) {
+          const page = pages[pIdx];
+          const { width, height } = page.getSize();
+          const pageNum = pIdx + 1;
+
+          // 1. Watermark across all pages
+          if (state.watermarkText.trim()) {
+            const wm = state.watermarkText.trim();
+            const wmSize = Math.max(28, Math.round(width / 11));
+            page.drawText(wm, {
+              x: width * 0.16,
+              y: height * 0.42,
+              size: wmSize,
+              font,
+              color: rgb(0.45, 0.45, 0.5),
+              opacity: state.watermarkOpacity,
+              rotate: degrees(35)
+            });
+          }
+
+          // 2. Page Numbers across all pages
+          if (state.addPageNumbers) {
+            const label = `Page ${pageNum} of ${pages.length}`;
+            const xPos = state.pageNumPosition === "bottom-center" ? width * 0.43 : width - 110;
+            page.drawText(label, {
+              x: xPos,
+              y: 22,
+              size: 10,
+              font,
+              color: rgb(0.2, 0.2, 0.25)
+            });
+          }
+
+          // 3. Page Annotations
+          const annots = state.annotations[pageNum] || [];
+          for (const a of annots) {
+            const c = hexToRgb(a.color);
+            const pdfColor = rgb(c.r, c.g, c.b);
+
+            if (a.type === "text") {
+              page.drawText(a.text, {
+                x: a.x * width,
+                y: height - a.y * height,
+                size: a.fontSize || 16,
+                font,
+                color: pdfColor
+              });
+            } else if (a.type === "highlight") {
+              page.drawRectangle({
+                x: a.x * width,
+                y: height - (a.y + a.h) * height,
+                width: a.w * width,
+                height: a.h * height,
+                color: rgb(0.98, 0.85, 0.15),
+                opacity: 0.35
+              });
+            } else if (a.type === "whiteout") {
+              page.drawRectangle({
+                x: a.x * width,
+                y: height - (a.y + a.h) * height,
+                width: a.w * width,
+                height: a.h * height,
+                color: rgb(1, 1, 1)
+              });
+            } else if (a.type === "rect") {
+              page.drawRectangle({
+                x: a.x * width,
+                y: height - (a.y + a.h) * height,
+                width: a.w * width,
+                height: a.h * height,
+                borderColor: pdfColor,
+                borderWidth: a.strokeWidth || 2
+              });
+            } else if (a.type === "draw" && a.points?.length > 1) {
+              for (let i = 1; i < a.points.length; i++) {
+                const p0 = a.points[i - 1];
+                const p1 = a.points[i];
+                page.drawLine({
+                  start: { x: p0.x * width, y: height - p0.y * height },
+                  end: { x: p1.x * width, y: height - p1.y * height },
+                  thickness: a.strokeWidth || 3,
+                  color: pdfColor
+                });
+              }
+            } else if (a.type === "signature" && a.imgData) {
+              const pngImg = await pdfDoc.embedPng(a.imgData);
+              page.drawImage(pngImg, {
+                x: a.x * width,
+                y: height - (a.y + a.h) * height,
+                width: a.w * width,
+                height: a.h * height
+              });
+            }
+          }
+        }
+
+        const outBytes = await pdfDoc.save();
+        const base = state.editDoc.name.replace(/\.pdf$/i, "");
+        downloadBytes(outBytes, `${base}_annotated.pdf`);
+        notify("Exported annotated PDF!");
+      } catch (err) {
+        notify("Export error: " + err.message);
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    // ================= IMAGES <-> PDF CONVERTER =================
+    window.addImagesToConvert = (e) => {
+      const files = Array.from(e.target.files || []);
+      files.forEach(f => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          state.imgList.push({
+            id: "img_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6),
+            name: f.name,
+            type: f.type,
+            dataUrl: reader.result
+          });
+          render();
+        };
+        reader.readAsDataURL(f);
+      });
+    };
+
+    window.convertImagesToPdf = async () => {
+      if (!state.imgList.length) return notify("Add at least 1 image first");
+      setBusy(true, "Converting images into PDF...");
+      try {
+        const { PDFDocument } = PDFLib;
+        const pdf = await PDFDocument.create();
+        for (const item of state.imgList) {
+          const embedded = item.type.includes("png")
+            ? await pdf.embedPng(item.dataUrl)
+            : await pdf.embedJpg(item.dataUrl);
+          const page = pdf.addPage([embedded.width, embedded.height]);
+          page.drawImage(embedded, { x: 0, y: 0, width: embedded.width, height: embedded.height });
+        }
+        downloadBytes(await pdf.save(), `Images_Combined_${state.imgList.length}p.pdf`);
+        notify(`Created ${state.imgList.length}-page PDF from images!`);
+      } catch (err) {
+        notify("Image conversion error: " + err.message);
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    window.loadPdfForImgExport = async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const pdf = await pdfjsLib.getDocument({ data: bytes.slice(0) }).promise;
+      state.exportImgDoc = { name: file.name, bytes, pageCount: pdf.numPages };
+      render();
+    };
+
+    window.exportPdfPagesToImages = async () => {
+      if (!state.exportImgDoc) return;
+      setBusy(true, "Rendering PDF pages to high-res images...");
+      try {
+        const pdf = await pdfjsLib.getDocument({ data: state.exportImgDoc.bytes.slice(0) }).promise;
+        const zip = new JSZip();
+        const ext = state.exportImgFormat === "image/png" ? "png" : "jpg";
+        const base = state.exportImgDoc.name.replace(/\.pdf$/i, "");
+
+        for (let i = 1; i <= pdf.numPages; i++) {
+          const page = await pdf.getPage(i);
+          const vp = page.getViewport({ scale: state.exportImgScale });
+          const canvas = document.createElement("canvas");
+          canvas.width = vp.width;
+          canvas.height = vp.height;
+          await page.render({ canvasContext: canvas.getContext("2d"), viewport: vp }).promise;
+          const dataUrl = canvas.toDataURL(state.exportImgFormat, 0.92);
+          const b64 = dataUrl.split(",")[1];
+          zip.file(`${base}_page_${String(i).padStart(2, "0")}.${ext}`, b64, { base64: true });
+        }
+
+        const zipBytes = await zip.generateAsync({ type: "uint8array" });
+        downloadBytes(zipBytes, `${base}_pages_${ext.toUpperCase()}.zip`, "application/zip");
+        notify(`Exported ${pdf.numPages} page image(s) as ZIP!`);
+      } catch (err) {
+        notify("Render error: " + err.message);
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    function render() {
+      let bodyHtml = "";
+
+      if (state.activeTab === "organize") {
+        const doc = state.masterDoc;
+        const activeCount = doc ? doc.pages.filter(p => !p.deleted).length : 0;
+        const selectedCount = doc ? doc.pages.filter(p => !p.deleted && p.selected).length : 0;
+
+        const cards = doc ? doc.pages.map((p, idx) => `
+          <div class="rounded-xl border p-2.5 transition flex flex-col justify-between ${p.deleted ? "bg-rose-950/20 border-rose-500/40 opacity-60" : p.selected ? "bg-indigo-950/30 border-indigo-500" : "bg-slate-900 border-slate-800"}">
+            <div class="flex items-center justify-between text-[11px] mb-2">
+              <label class="flex items-center gap-1.5 font-bold text-slate-200 cursor-pointer">
+                <input type="checkbox" ${p.selected ? "checked" : ""} onchange="toggleSelectPage(${idx})" class="rounded accent-indigo-500" />
+                <span>Page ${idx + 1}</span>
+              </label>
+              <span class="text-[10px] font-mono text-slate-400">Orig #${p.origIndex + 1}${p.rotation ? ` • ${p.rotation}°` : ""}</span>
+            </div>
+
+            <div class="bg-slate-950 rounded-lg h-44 flex items-center justify-center overflow-hidden border border-slate-800/80 my-1">
+              ${p.thumbUrl
+                ? `<img src="${p.thumbUrl}" style="transform: rotate(${p.rotation}deg);" class="max-h-40 max-w-full object-contain transition-transform duration-200 shadow" />`
+                : `<div class="text-xs text-slate-500 font-semibold">Page ${p.origIndex + 1}</div>`}
+            </div>
+
+            <div class="grid grid-cols-5 gap-1 pt-2 text-[11px]">
+              <button title="Move Left" onclick="movePage(${idx}, -1)" class="py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold">◀</button>
+              <button title="Rotate Left 90°" onclick="rotatePage(${idx}, -90)" class="py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold">↺</button>
+              <button title="Rotate Right 90°" onclick="rotatePage(${idx}, 90)" class="py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold">↻</button>
+              <button title="Duplicate Page" onclick="duplicatePage(${idx})" class="py-1 rounded bg-slate-800 hover:bg-slate-700 text-sky-300 font-bold">⧉</button>
+              <button title="${p.deleted ? "Restore Page" : "Delete Page"}" onclick="toggleDeletePage(${idx})" class="py-1 rounded ${p.deleted ? "bg-emerald-600 text-white" : "bg-rose-500/20 text-rose-300 hover:bg-rose-500/30"} font-bold">${p.deleted ? "↺" : "🗑"}</button>
+            </div>
+            <div class="mt-1">
+              <button onclick="movePage(${idx}, 1)" class="w-full py-0.5 rounded bg-slate-800/60 hover:bg-slate-800 text-[10px] text-slate-400">Move Right ▶</button>
+            </div>
+          </div>
+        `).join("") : "";
+
+        bodyHtml = `
+          <div class="space-y-4">
+            <div class="bg-slate-900 border border-slate-800 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 class="text-sm font-extrabold text-white">Visual Page Organizer — Reorder, Rotate, Delete & Extract</h2>
+                <p class="text-xs text-slate-400">100% client-side processing in your browser — files never leave your device.</p>
+              </div>
+              <label class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold cursor-pointer shadow">
+                📂 ${doc ? "Open Another PDF" : "Open PDF File"}
+                <input type="file" accept="application/pdf,.pdf" class="hidden" onchange="loadMasterPdf(event)" />
+              </label>
+            </div>
+
+            ${doc ? `
+              <div class="bg-slate-900 border border-slate-800 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-2 text-xs">
+                  <span class="font-bold text-white">${esc(doc.name)}</span>
+                  <span class="px-2 py-0.5 rounded bg-slate-800 text-slate-300">${activeCount} active / ${doc.pages.length} total</span>
+                  <button onclick="rotateAllPages(-90)" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold">↺ Rotate All Left</button>
+                  <button onclick="rotateAllPages(90)" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold">↻ Rotate All Right</button>
+                  <button onclick="insertBlankPage()" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 font-semibold">+ Blank A4 Page</button>
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                  ${selectedCount ? `<button onclick="exportOrganizedPdf(true)" class="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold">⬇ Extract Selected (${selectedCount})</button>` : ""}
+                  <button onclick="exportOrganizedPdf(false)" class="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow">⬇ Download Updated PDF</button>
+                </div>
+              </div>
+
+              <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3">
+                ${cards}
+              </div>
+            ` : `
+              <label class="flex flex-col items-center justify-center p-12 rounded-2xl border-2 border-dashed border-slate-700 bg-slate-900/50 hover:border-indigo-500/60 cursor-pointer text-center">
+                <div class="text-3xl mb-2">📑</div>
+                <div class="text-sm font-bold text-white">Drop or Select a PDF to Reorder, Rotate, Delete or Extract Pages</div>
+                <div class="text-xs text-slate-400 mt-1">Visual thumbnails let you arrange pages cleanly before saving</div>
+                <input type="file" accept="application/pdf,.pdf" class="hidden" onchange="loadMasterPdf(event)" />
+              </label>
+            `}
+          </div>
+        `;
+      } else if (state.activeTab === "merge") {
+        const listHtml = state.mergeList.map((item, idx) => `
+          <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 flex flex-wrap items-center justify-between gap-3">
+            <div class="flex items-center gap-3 min-w-0">
+              <span class="w-6 h-6 rounded-lg bg-indigo-500/20 text-indigo-300 font-extrabold text-xs flex items-center justify-center">${idx + 1}</span>
+              <div class="min-w-0">
+                <div class="text-xs font-bold text-white truncate">${esc(item.name)}</div>
+                <div class="text-[11px] text-slate-400">${item.pageCount} page(s) available</div>
+              </div>
+            </div>
+            <div class="flex items-center gap-2">
+              <label class="text-[11px] text-slate-400 flex items-center gap-1.5">
+                <span>Pages:</span>
+                <input type="text" value="${esc(item.rangeStr)}" oninput="state.mergeList[${idx}].rangeStr=this.value" class="w-24 px-2 py-1 rounded bg-slate-900 border border-slate-700 text-xs text-white font-mono" />
+              </label>
+              <button onclick="moveMergeItem(${idx}, -1)" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-xs">↑</button>
+              <button onclick="moveMergeItem(${idx}, 1)" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-xs">↓</button>
+              <button onclick="state.mergeList.splice(${idx}, 1); render();" class="px-2 py-1 rounded bg-rose-500/20 text-rose-300 text-xs font-bold">✕</button>
+            </div>
+          </div>
+        `).join("");
+
+        bodyHtml = `
+          <div class="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-4">
+            <div class="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 class="text-sm font-extrabold text-white">Merge Multiple PDFs (With Custom Page Ranges)</h2>
+                <p class="text-xs text-slate-400">Combine multiple drawings, reports, or attachments into a single PDF in exact order.</p>
+              </div>
+              <label class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold cursor-pointer">
+                + Add PDF Files
+                <input type="file" accept="application/pdf,.pdf" multiple class="hidden" onchange="addFilesToMerge(event)" />
+              </label>
+            </div>
+
+            ${state.mergeList.length ? `
+              <div class="space-y-2">${listHtml}</div>
+              <div class="flex items-center justify-between pt-2">
+                <button onclick="state.mergeList=[]; render();" class="px-3 py-2 rounded-lg bg-slate-800 text-xs text-slate-300 font-semibold">Clear List</button>
+                <button onclick="executeMerge()" class="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold shadow-lg">
+                  🔗 Merge ${state.mergeList.length} PDF(s) & Download
+                </button>
+              </div>
+            ` : `
+              <label class="flex flex-col items-center justify-center p-10 rounded-xl border-2 border-dashed border-slate-700 bg-slate-950/50 cursor-pointer text-center">
+                <div class="text-2xl mb-1">🔗</div>
+                <div class="text-xs font-bold text-white">Select 2 or more PDF files to combine</div>
+                <div class="text-[11px] text-slate-400 mt-0.5">Supports selective page ranges per file (e.g. "1-3, 7")</div>
+                <input type="file" accept="application/pdf,.pdf" multiple class="hidden" onchange="addFilesToMerge(event)" />
+              </label>
+            `}
+          </div>
+        `;
+      } else if (state.activeTab === "split") {
+        const sDoc = state.splitDoc;
+        bodyHtml = `
+          <div class="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-4">
+            <div class="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 class="text-sm font-extrabold text-white">Split PDF into Separate Files or ZIP</h2>
+                <p class="text-xs text-slate-400">Split by custom page ranges, every single page, or fixed N-page chunks.</p>
+              </div>
+              <label class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold cursor-pointer">
+                📂 Select PDF to Split
+                <input type="file" accept="application/pdf,.pdf" class="hidden" onchange="loadSplitPdf(event)" />
+              </label>
+            </div>
+
+            ${sDoc ? `
+              <div class="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-4">
+                <div class="flex items-center justify-between">
+                  <span class="text-xs font-bold text-white">${esc(sDoc.name)}</span>
+                  <span class="text-xs font-bold text-indigo-300">${sDoc.pageCount} Total Pages</span>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <button onclick="state.splitMode='ranges'; render();" class="p-3 rounded-xl border text-left ${state.splitMode === "ranges" ? "bg-indigo-600/20 border-indigo-500 text-white" : "bg-slate-900 border-slate-800 text-slate-400"}">
+                    <div class="text-xs font-bold">Custom Ranges</div>
+                    <div class="text-[11px] opacity-80">e.g. 1-3, 4-8, 9-12</div>
+                  </button>
+                  <button onclick="state.splitMode='each'; render();" class="p-3 rounded-xl border text-left ${state.splitMode === "each" ? "bg-indigo-600/20 border-indigo-500 text-white" : "bg-slate-900 border-slate-800 text-slate-400"}">
+                    <div class="text-xs font-bold">Burst All Pages</div>
+                    <div class="text-[11px] opacity-80">1 PDF per page (ZIP)</div>
+                  </button>
+                  <button onclick="state.splitMode='fixed'; render();" class="p-3 rounded-xl border text-left ${state.splitMode === "fixed" ? "bg-indigo-600/20 border-indigo-500 text-white" : "bg-slate-900 border-slate-800 text-slate-400"}">
+                    <div class="text-xs font-bold">Fixed Page Chunks</div>
+                    <div class="text-[11px] opacity-80">Every N pages per PDF</div>
+                  </button>
+                </div>
+
+                ${state.splitMode === "ranges" ? `
+                  <div>
+                    <label class="block text-[11px] font-bold uppercase text-slate-400 mb-1">Comma-Separated Page Ranges</label>
+                    <input type="text" value="${esc(state.splitRanges)}" oninput="state.splitRanges=this.value" placeholder="1-3, 4-6, 7" class="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white font-mono" />
+                  </div>
+                ` : state.splitMode === "fixed" ? `
+                  <div>
+                    <label class="block text-[11px] font-bold uppercase text-slate-400 mb-1">Pages Per Split File</label>
+                    <input type="number" min="1" max="${sDoc.pageCount}" value="${state.splitFixedSize}" oninput="state.splitFixedSize=this.value" class="w-32 px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white font-bold" />
+                  </div>
+                ` : ""}
+
+                <button onclick="executeSplit()" class="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold shadow-lg">
+                  ✂️ Split PDF & Download
+                </button>
+              </div>
+            ` : `
+              <div class="p-8 text-center text-xs text-slate-500 border border-dashed border-slate-800 rounded-xl">
+                Choose a PDF file above to configure split ranges or burst individual pages.
+              </div>
+            `}
+          </div>
+        `;
+      } else if (state.activeTab === "edit") {
+        const eDoc = state.editDoc;
+        bodyHtml = `
+          <div class="space-y-4">
+            <div class="bg-slate-900 border border-slate-800 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 class="text-sm font-extrabold text-white">Edit, Annotate, Stamp, Sign & Watermark PDF</h2>
+                <p class="text-xs text-slate-400">Add text callouts, freehand markup, highlights, whiteout redactions, signatures, stamps, watermarks & page numbers.</p>
+              </div>
+              <label class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold cursor-pointer">
+                📂 Open PDF to Edit
+                <input type="file" accept="application/pdf,.pdf" class="hidden" onchange="loadEditPdf(event)" />
+              </label>
+            </div>
+
+            ${eDoc ? `
+              <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                <div class="lg:col-span-8 bg-slate-900 border border-slate-800 rounded-xl p-3 space-y-3">
+                  <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      ${[
+                        ["text", "🔤 Text"],
+                        ["draw", "✏️ Pen"],
+                        ["highlight", "🖍 Highlight"],
+                        ["rect", "⬜ Box"],
+                        ["whiteout", "🩹 Whiteout"]
+                      ].map(([id, lbl]) => `
+                        <button onclick="state.editTool='${id}'; render(); setTimeout(renderEditCanvas, 20);" class="px-2.5 py-1.5 rounded-lg text-xs font-bold ${state.editTool === id ? "bg-indigo-600 text-white" : "bg-slate-800 text-slate-300"}">${lbl}</button>
+                      `).join("")}
+                      <button onclick="state.sigModalOpen=true; render(); setTimeout(initSigPad, 30);" class="px-2.5 py-1.5 rounded-lg text-xs font-bold bg-sky-600/20 text-sky-300 border border-sky-500/40">✍️ Sign</button>
+                    </div>
+                    <div class="flex items-center gap-2">
+                      <input type="color" value="${state.editColor}" onchange="state.editColor=this.value" class="w-7 h-7 rounded bg-transparent border-0 cursor-pointer" />
+                      <button onclick="undoAnnotation()" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-200">↶ Undo</button>
+                    </div>
+                  </div>
+
+                  ${state.editTool === "text" ? `
+                    <div class="flex flex-wrap items-center gap-2 bg-slate-950 p-2 rounded-lg border border-slate-800 text-xs">
+                      <span class="text-slate-400 font-bold">Text to place (tap page):</span>
+                      <input type="text" value="${esc(state.editTextInput)}" oninput="state.editTextInput=this.value" class="flex-1 px-2.5 py-1 rounded bg-slate-900 border border-slate-700 text-white" />
+                      <input type="number" min="8" max="72" value="${state.editFontSize}" oninput="state.editFontSize=parseInt(this.value,10)||16" class="w-16 px-2 py-1 rounded bg-slate-900 border border-slate-700 text-white text-center" />
+                    </div>
+                  ` : ""}
+
+                  <div class="flex items-center justify-between text-xs bg-slate-950 px-3 py-2 rounded-lg border border-slate-800">
+                    <button ${state.editPageNum <= 1 ? "disabled" : ""} onclick="state.editPageNum--; render(); setTimeout(renderEditCanvas, 20);" class="px-2.5 py-1 rounded bg-slate-800 disabled:opacity-40 font-bold">◀ Prev</button>
+                    <span class="font-bold text-white">Page ${state.editPageNum} of ${eDoc.pageCount}</span>
+                    <button ${state.editPageNum >= eDoc.pageCount ? "disabled" : ""} onclick="state.editPageNum++; render(); setTimeout(renderEditCanvas, 20);" class="px-2.5 py-1 rounded bg-slate-800 disabled:opacity-40 font-bold">Next ▶</button>
+                  </div>
+
+                  <div class="relative w-full overflow-x-auto bg-slate-950 rounded-xl border border-slate-800 flex justify-center p-2">
+                    <div class="relative inline-block shadow-2xl">
+                      <canvas id="pdfBgCanvas" class="block rounded"></canvas>
+                      <canvas id="pdfFgCanvas"
+                        onmousedown="onAnnotDown(event)"
+                        onmousemove="onAnnotMove(event)"
+                        onmouseup="onAnnotUp()"
+                        ontouchstart="onAnnotDown(event)"
+                        ontouchmove="onAnnotMove(event)"
+                        ontouchend="onAnnotUp()"
+                        class="annot-canvas absolute inset-0 cursor-crosshair"></canvas>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="lg:col-span-4 space-y-3">
+                  <div class="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
+                    <div class="text-xs font-extrabold text-white">Quick Engineering Stamps</div>
+                    <div class="grid grid-cols-2 gap-2">
+                      <button onclick="applyStampPreset('APPROVED', '#10b981')" class="py-2 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-xs font-extrabold">✓ APPROVED</button>
+                      <button onclick="applyStampPreset('REVIEWED', '#3b82f6')" class="py-2 rounded-lg bg-sky-500/15 border border-sky-500/40 text-sky-300 text-xs font-extrabold">👁 REVIEWED</button>
+                      <button onclick="applyStampPreset('FOR CONSTRUCTION', '#6366f1')" class="py-2 rounded-lg bg-indigo-500/15 border border-indigo-500/40 text-indigo-300 text-[11px] font-extrabold">🏗 FOR CONST.</button>
+                      <button onclick="applyStampPreset('REVISE & RESUBMIT', '#ef4444')" class="py-2 rounded-lg bg-rose-500/15 border border-rose-500/40 text-rose-300 text-[11px] font-extrabold">✕ REVISE</button>
+                    </div>
+                  </div>
+
+                  <div class="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
+                    <div class="text-xs font-extrabold text-white">Document-Wide Stamp & Numbering</div>
+                    <div>
+                      <label class="block text-[11px] text-slate-400 font-bold mb-1">Diagonal Watermark (All Pages)</label>
+                      <input type="text" placeholder="e.g. PRELIMINARY / CONFIDENTIAL" value="${esc(state.watermarkText)}" oninput="state.watermarkText=this.value" class="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white" />
+                    </div>
+                    <label class="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+                      <input type="checkbox" ${state.addPageNumbers ? "checked" : ""} onchange="state.addPageNumbers=this.checked; render(); setTimeout(renderEditCanvas, 20);" class="rounded accent-indigo-500" />
+                      <span>Stamp "Page X of Y" footer on all pages</span>
+                    </label>
+                    <button onclick="exportEditedPdf()" class="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold shadow-lg">
+                      ⬇ Save & Download Edited PDF
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ` : `
+              <div class="p-10 text-center text-xs text-slate-500 bg-slate-900/50 border border-dashed border-slate-800 rounded-xl">
+                Open a PDF above to draw, add text, whiteout, sign, or stamp pages.
+              </div>
+            `}
+          </div>
+        `;
+      } else {
+        // Convert Images <-> PDF
+        const imgCards = state.imgList.map((im, i) => `
+          <div class="p-2 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between gap-2 text-xs">
+            <div class="flex items-center gap-2.5 min-w-0">
+              <img src="${im.dataUrl}" class="w-10 h-10 object-cover rounded border border-slate-700" />
+              <span class="truncate text-white font-semibold">${esc(im.name)}</span>
+            </div>
+            <button onclick="state.imgList.splice(${i},1); render();" class="text-rose-400 font-bold px-2">✕</button>
+          </div>
+        `).join("");
+
+        bodyHtml = `
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div class="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-4">
+              <div>
+                <h2 class="text-sm font-extrabold text-white">Images (JPG / PNG) → Multi-Page PDF</h2>
+                <p class="text-xs text-slate-400">Combine site photos, scanned receipts, or drawings into a clean PDF.</p>
+              </div>
+              <label class="flex flex-col items-center justify-center p-6 rounded-xl border-2 border-dashed border-indigo-500/40 bg-indigo-950/15 cursor-pointer text-center">
+                <span class="text-xs font-bold text-indigo-300">+ Select JPG / PNG Images</span>
+                <input type="file" accept="image/png,image/jpeg,image/jpg" multiple class="hidden" onchange="addImagesToConvert(event)" />
+              </label>
+              <div class="space-y-2 max-h-64 overflow-y-auto">${imgCards}</div>
+              ${state.imgList.length ? `
+                <button onclick="convertImagesToPdf()" class="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold">
+                  📄 Build ${state.imgList.length}-Page PDF
+                </button>
+              ` : ""}
+            </div>
+
+            <div class="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-4">
+              <div>
+                <h2 class="text-sm font-extrabold text-white">PDF Pages → High-Res Images (ZIP)</h2>
+                <p class="text-xs text-slate-400">Render every page of a PDF into crisp PNG or JPEG images.</p>
+              </div>
+              <label class="flex flex-col items-center justify-center p-6 rounded-xl border-2 border-dashed border-sky-500/40 bg-sky-950/15 cursor-pointer text-center">
+                <span class="text-xs font-bold text-sky-300">📂 Select PDF to Export as Images</span>
+                <input type="file" accept="application/pdf,.pdf" class="hidden" onchange="loadPdfForImgExport(event)" />
+              </label>
+              ${state.exportImgDoc ? `
+                <div class="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-3 text-xs">
+                  <div class="font-bold text-white">${esc(state.exportImgDoc.name)} (${state.exportImgDoc.pageCount} pages)</div>
+                  <div class="grid grid-cols-2 gap-2">
+                    <select onchange="state.exportImgFormat=this.value" class="px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-white">
+                      <option value="image/png" ${state.exportImgFormat === "image/png" ? "selected" : ""}>PNG (Lossless)</option>
+                      <option value="image/jpeg" ${state.exportImgFormat === "image/jpeg" ? "selected" : ""}>JPEG (Compact)</option>
+                    </select>
+                    <select onchange="state.exportImgScale=parseFloat(this.value)" class="px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-white">
+                      <option value="1.5" ${state.exportImgScale === 1.5 ? "selected" : ""}>1.5x Standard</option>
+                      <option value="2" ${state.exportImgScale === 2 ? "selected" : ""}>2.0x High-Res</option>
+                      <option value="3" ${state.exportImgScale === 3 ? "selected" : ""}>3.0x Ultra-Crisp</option>
+                    </select>
+                  </div>
+                  <button onclick="exportPdfPagesToImages()" class="w-full py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-extrabold">
+                    🖼 Export All Pages as ZIP
+                  </button>
+                </div>
+              ` : ""}
+            </div>
+          </div>
+        `;
+      }
+
+      document.getElementById("app").innerHTML = `
+        <div class="min-h-screen flex flex-col">
+          ${state.toast ? `<div class="fixed top-4 left-1/2 -translate-x-1/2 z-50 bg-indigo-600 text-white text-xs font-bold px-4 py-2 rounded-full shadow-xl">${esc(state.toast)}</div>` : ""}
+          ${state.busy ? `
+            <div class="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+              <div class="bg-slate-900 border border-slate-700 rounded-2xl px-6 py-4 text-center space-y-2">
+                <div class="text-sm font-extrabold text-indigo-300 animate-pulse">⏳ ${esc(state.busyMsg)}</div>
+              </div>
+            </div>
+          ` : ""}
+
+          <header class="sticky top-0 z-30 bg-slate-950/95 backdrop-blur border-b border-slate-800 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div class="flex items-center gap-3">
+              <div class="w-9 h-9 rounded-xl bg-rose-600 flex items-center justify-center font-extrabold text-white text-sm shadow-lg shadow-rose-600/30">PDF</div>
+              <div>
+                <div class="flex items-center gap-2">
+                  <h1 class="font-extrabold text-base text-white tracking-tight">PDFForge Studio</h1>
+                  <span class="text-[10px] px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-bold">100% Local & Private</span>
+                </div>
+                <p class="text-[11px] text-slate-400">Merge, Split, Reorder, Rotate, Annotate, Sign & Convert PDFs Offline</p>
+              </div>
+            </div>
+          </header>
+
+          <main class="flex-1 max-w-6xl w-full mx-auto p-4 space-y-4">
+            <div class="flex gap-2 overflow-x-auto no-scrollbar border-b border-slate-800 pb-2">
+              ${[
+                ["organize", "📑 Organize & Rotate"],
+                ["merge", "🔗 Merge PDFs"],
+                ["split", "✂️ Split PDF"],
+                ["edit", "✍️ Edit, Sign & Stamp"],
+                ["convert", "🖼 Images ↔ PDF"]
+              ].map(([id, label]) => `
+                <button onclick="state.activeTab='${id}'; render(); ${id === "edit" ? "setTimeout(renderEditCanvas, 30);" : ""}" class="shrink-0 px-3.5 py-2 rounded-lg text-xs font-bold transition ${state.activeTab === id ? "bg-indigo-600 text-white" : "bg-slate-900 text-slate-400 hover:text-white"}">${label}</button>
+              `).join("")}
+            </div>
+
+            ${bodyHtml}
+          </main>
+
+          ${state.sigModalOpen ? `
+            <div class="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+              <div class="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-4 space-y-3">
+                <div class="flex items-center justify-between">
+                  <h3 class="text-sm font-extrabold text-white">Draw Signature</h3>
+                  <button onclick="state.sigModalOpen=false; render();" class="text-slate-400 text-xs font-bold">✕</button>
+                </div>
+                <canvas id="sigCanvas" width="400" height="160"
+                  onmousedown="sigDown(event)" onmousemove="sigMove(event)" onmouseup="sigUp()"
+                  ontouchstart="sigDown(event)" ontouchmove="sigMove(event)" ontouchend="sigUp()"
+                  class="annot-canvas w-full rounded-xl border border-slate-700 bg-white cursor-crosshair"></canvas>
+                <div class="flex justify-between gap-2">
+                  <button onclick="initSigPad()" class="px-3 py-2 rounded-lg bg-slate-800 text-xs font-bold text-slate-300">Clear</button>
+                  <button onclick="placeSignatureOnPage()" class="px-4 py-2 rounded-lg bg-indigo-600 text-white text-xs font-bold">Insert Signature</button>
+                </div>
+              </div>
+            </div>
+          ` : ""}
+        </div>
+      `;
+    }
+
+    render();
+  </script>
+</body>
+</html>
