@@ -29,6 +29,11 @@
       pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
     }
 
+    // Cache decoded PDF.js documents outside reactive renders so canvases never glitch or wipe
+    let cachedEditPdf = null;
+    let cachedEditBytesRef = null;
+    let activeRenderTask = null;
+
     const state = {
       activeTab: "organize", // organize | merge | split | edit | convert
       toast: "",
@@ -36,46 +41,61 @@
       busyMsg: "",
 
       // Organize & Pages Workspace (Master PDF)
-      masterDoc: null, // { name, bytes, pageCount, pages: [{ origIndex, rotation, deleted, selected, thumbUrl }] }
+      masterDoc: null,
 
       // Merge Queue
-      mergeList: [], // [{ id, name, bytes, pageCount, rangeStr }]
+      mergeList: [],
 
       // Split Tool
-      splitDoc: null, // { name, bytes, pageCount }
-      splitMode: "ranges", // ranges | each | fixed
+      splitDoc: null,
+      splitMode: "ranges",
       splitRanges: "1-2, 3-5",
       splitFixedSize: 1,
 
-      // Edit / Annotate / Stamp / Watermark
+      // Edit / Annotate / Word Edit / Sign / Stamp / Watermark
       editDoc: null, // { name, bytes, pageCount }
       editPageNum: 1,
-      editTool: "text", // text | draw | highlight | rect | whiteout | signature
-      editColor: "#ef4444",
-      editFontSize: 16,
+      editTool: "editword", // editword | text | draw | highlight | rect | whiteout | signature
+      editColor: "#0f172a",
+      editFontSize: 14,
       editStrokeWidth: 3,
       editTextInput: "APPROVED",
-      annotations: {}, // { [pageNum]: [ { type, x, y, w, h, color, text, fontSize, points, strokeWidth, imgData } ] }
+      annotations: {}, // { [pageNum]: [ ... ] }
+      detectedWords: {}, // { [pageNum]: [ { str, x, y, w, h, fontSize } ] }
+      editingWordBox: null, // { x, y, w, h, origText, newText, fontSize, color, bgColor }
+      selectedAnnotIdx: -1, // for dragging/resizing signature or text box
       watermarkText: "",
       watermarkOpacity: 0.25,
       addPageNumbers: false,
       pageNumPosition: "bottom-right",
+
+      // Signature Modal (Draw OR Upload Image)
       sigModalOpen: false,
+      sigTab: "draw", // draw | upload
+      sigUploadedDataUrl: "",
+      sigRemoveBg: true,
 
       // Images <-> PDF
-      imgList: [], // [{ id, name, dataUrl, type }]
-      exportImgDoc: null, // { name, bytes, pageCount }
+      imgList: [],
+      exportImgDoc: null,
       exportImgScale: 2.0,
       exportImgFormat: "image/png"
     };
 
     function notify(msg) {
       state.toast = msg;
-      render();
+      const toastEl = document.getElementById("toastBanner");
+      if (toastEl) {
+        toastEl.textContent = msg;
+        toastEl.classList.remove("hidden");
+      } else {
+        render();
+      }
       setTimeout(() => {
         if (state.toast === msg) {
           state.toast = "";
-          render();
+          const el = document.getElementById("toastBanner");
+          if (el) el.classList.add("hidden");
         }
       }, 3000);
     }
@@ -225,7 +245,7 @@
       try {
         const { PDFDocument } = PDFLib;
         const doc = await PDFDocument.load(state.masterDoc.bytes);
-        doc.addPage([595.28, 841.89]); // A4
+        doc.addPage([595.28, 841.89]);
         const newBytes = await doc.save();
         const newIdx = doc.getPageCount() - 1;
         state.masterDoc.bytes = newBytes;
@@ -419,30 +439,62 @@
       }
     };
 
-    // ================= EDIT / ANNOTATE / STAMP / WATERMARK =================
+    // ================= EDIT / WORD REPLACE / SIGN (DRAW & IMAGE) / STAMP =================
     window.loadEditPdf = async (e) => {
       const file = e.target.files?.[0];
       if (!file) return;
-      setBusy(true, "Loading PDF editor...");
+      setBusy(true, "Loading PDF editor & scanning words...");
       try {
         const { PDFDocument } = PDFLib;
         const bytes = new Uint8Array(await file.arrayBuffer());
         const doc = await PDFDocument.load(bytes);
+        cachedEditPdf = null;
+        cachedEditBytesRef = null;
         state.editDoc = { name: file.name, bytes, pageCount: doc.getPageCount() };
         state.editPageNum = 1;
         state.annotations = {};
-        notify(`Loaded ${file.name} for editing`);
+        state.detectedWords = {};
+        state.editingWordBox = null;
+        state.selectedAnnotIdx = -1;
         setBusy(false);
-        setTimeout(renderEditCanvas, 50);
+        await renderEditCanvas();
+        notify(`Loaded ${file.name} (${doc.getPageCount()} pages)`);
       } catch (err) {
         setBusy(false);
         notify("Error: " + err.message);
       }
     };
 
-    let isDrawing = false;
-    let currentStroke = null;
-    let dragStart = null;
+    window.setEditTool = (tool) => {
+      state.editTool = tool;
+      state.editingWordBox = null;
+      // Update toolbar buttons without destroying the rendered canvas
+      document.querySelectorAll("[data-edit-tool]").forEach(btn => {
+        const active = btn.getAttribute("data-edit-tool") === tool;
+        btn.className = `px-2.5 py-1.5 rounded-lg text-xs font-bold transition ${active ? "bg-indigo-600 text-white" : "bg-slate-800 text-slate-300 hover:bg-slate-700"}`;
+      });
+      const textBar = document.getElementById("textToolBar");
+      const wordHint = document.getElementById("editWordHint");
+      if (textBar) textBar.classList.toggle("hidden", tool !== "text");
+      if (wordHint) wordHint.classList.toggle("hidden", tool !== "editword");
+      redrawAnnotationsOverlay();
+    };
+
+    window.changeEditPage = async (delta) => {
+      if (!state.editDoc) return;
+      const next = state.editPageNum + delta;
+      if (next < 1 || next > state.editDoc.pageCount) return;
+      state.editPageNum = next;
+      state.editingWordBox = null;
+      state.selectedAnnotIdx = -1;
+      const lbl = document.getElementById("editPageLabel");
+      const prevBtn = document.getElementById("editPrevBtn");
+      const nextBtn = document.getElementById("editNextBtn");
+      if (lbl) lbl.textContent = `Page ${state.editPageNum} of ${state.editDoc.pageCount}`;
+      if (prevBtn) prevBtn.disabled = state.editPageNum <= 1;
+      if (nextBtn) nextBtn.disabled = state.editPageNum >= state.editDoc.pageCount;
+      await renderEditCanvas();
+    };
 
     async function renderEditCanvas() {
       if (!state.editDoc || state.activeTab !== "edit") return;
@@ -450,21 +502,71 @@
       const fgCanvas = document.getElementById("pdfFgCanvas");
       if (!bgCanvas || !fgCanvas) return;
 
-      const pdf = await pdfjsLib.getDocument({ data: state.editDoc.bytes.slice(0) }).promise;
-      const page = await pdf.getPage(state.editPageNum);
-      const containerWidth = Math.min(760, bgCanvas.parentElement?.clientWidth || 680);
-      const unscaled = page.getViewport({ scale: 1 });
-      const scale = containerWidth / unscaled.width;
-      const viewport = page.getViewport({ scale });
+      try {
+        if (activeRenderTask) {
+          try { activeRenderTask.cancel(); } catch (e) {}
+          activeRenderTask = null;
+        }
 
-      bgCanvas.width = viewport.width;
-      bgCanvas.height = viewport.height;
-      fgCanvas.width = viewport.width;
-      fgCanvas.height = viewport.height;
+        if (!cachedEditPdf || cachedEditBytesRef !== state.editDoc.bytes) {
+          cachedEditPdf = await pdfjsLib.getDocument({ data: state.editDoc.bytes.slice(0) }).promise;
+          cachedEditBytesRef = state.editDoc.bytes;
+        }
 
-      const bgCtx = bgCanvas.getContext("2d");
-      await page.render({ canvasContext: bgCtx, viewport }).promise;
-      redrawAnnotationsOverlay();
+        const page = await cachedEditPdf.getPage(state.editPageNum);
+        const holder = document.getElementById("canvasScrollHolder");
+        const containerWidth = Math.max(320, Math.min(780, (holder?.clientWidth || 700) - 24));
+        const unscaled = page.getViewport({ scale: 1 });
+        const scale = containerWidth / unscaled.width;
+        const viewport = page.getViewport({ scale });
+
+        // Render to an offscreen canvas first so there is zero flicker or blank flash
+        const offCanvas = document.createElement("canvas");
+        offCanvas.width = Math.round(viewport.width);
+        offCanvas.height = Math.round(viewport.height);
+        const offCtx = offCanvas.getContext("2d");
+
+        activeRenderTask = page.render({ canvasContext: offCtx, viewport });
+        await activeRenderTask.promise;
+        activeRenderTask = null;
+
+        bgCanvas.width = offCanvas.width;
+        bgCanvas.height = offCanvas.height;
+        fgCanvas.width = offCanvas.width;
+        fgCanvas.height = offCanvas.height;
+
+        bgCanvas.getContext("2d").drawImage(offCanvas, 0, 0);
+
+        // Extract selectable/editable text items with bounding boxes for this page
+        if (!state.detectedWords[state.editPageNum]) {
+          const tc = await page.getTextContent();
+          const words = [];
+          tc.items.forEach(item => {
+            const s = (item.str || "").trim();
+            if (!s) return;
+            const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
+            const fontHeight = Math.hypot(tx[2], tx[3]) || 12;
+            const itemWidth = Math.max(18, (item.width || 40) * scale);
+            const left = tx[4];
+            const top = tx[5] - fontHeight * 0.85;
+            words.push({
+              str: item.str,
+              x: Math.max(0, left / viewport.width),
+              y: Math.max(0, top / viewport.height),
+              w: Math.min(1, itemWidth / viewport.width),
+              h: Math.min(1, (fontHeight * 1.18) / viewport.height),
+              fontSize: Math.max(8, Math.round(fontHeight / scale))
+            });
+          });
+          state.detectedWords[state.editPageNum] = words;
+        }
+
+        redrawAnnotationsOverlay();
+      } catch (err) {
+        if (err?.name !== "RenderingCancelledException") {
+          console.error(err);
+        }
+      }
     }
 
     function redrawAnnotationsOverlay() {
@@ -475,9 +577,30 @@
       const H = fgCanvas.height;
       ctx.clearRect(0, 0, W, H);
 
+      // Show faint dashed guide boxes over existing PDF words when in "Edit Existing Text" mode
+      if (state.editTool === "editword") {
+        const words = state.detectedWords[state.editPageNum] || [];
+        ctx.save();
+        ctx.strokeStyle = "rgba(99, 102, 241, 0.35)";
+        ctx.fillStyle = "rgba(99, 102, 241, 0.06)";
+        ctx.lineWidth = 1;
+        for (const wd of words) {
+          ctx.fillRect(wd.x * W, wd.y * H, wd.w * W, wd.h * H);
+          ctx.strokeRect(wd.x * W, wd.y * H, wd.w * W, wd.h * H);
+        }
+        ctx.restore();
+      }
+
       const list = state.annotations[state.editPageNum] || [];
-      for (const a of list) {
-        if (a.type === "text") {
+      list.forEach((a, idx) => {
+        if (a.type === "wordreplace") {
+          // Cover original word cleanly and draw replacement text
+          ctx.fillStyle = a.bgColor || "#ffffff";
+          ctx.fillRect(a.x * W - 2, a.y * H - 1, a.w * W + 4, a.h * H + 3);
+          ctx.font = `${a.bold ? "bold " : ""}${Math.round(a.fontSize * (W / 595))}px Helvetica, Arial, sans-serif`;
+          ctx.fillStyle = a.color || "#0f172a";
+          ctx.fillText(a.text, a.x * W, (a.y + a.h * 0.78) * H);
+        } else if (a.type === "text") {
           ctx.font = `bold ${Math.round(a.fontSize * (W / 595))}px Helvetica, Arial, sans-serif`;
           ctx.fillStyle = a.color;
           ctx.fillText(a.text, a.x * W, a.y * H);
@@ -507,8 +630,18 @@
           ctx.stroke();
         } else if (a.type === "signature" && a._imgObj) {
           ctx.drawImage(a._imgObj, a.x * W, a.y * H, a.w * W, a.h * H);
+          if (idx === state.selectedAnnotIdx) {
+            ctx.strokeStyle = "#6366f1";
+            ctx.lineWidth = 2;
+            ctx.setLineDash([4, 3]);
+            ctx.strokeRect(a.x * W, a.y * H, a.w * W, a.h * H);
+            ctx.setLineDash([]);
+            // Bottom-right resize handle
+            ctx.fillStyle = "#6366f1";
+            ctx.fillRect((a.x + a.w) * W - 6, (a.y + a.h) * H - 6, 12, 12);
+          }
         }
-      }
+      });
     }
 
     function getCanvasRelPos(e, canvas) {
@@ -521,11 +654,127 @@
       };
     }
 
+    let isDrawing = false;
+    let currentStroke = null;
+    let dragStart = null;
+    let draggingSigMode = null; // "move" | "resize"
+    let dragOrigBox = null;
+
+    function openInlineWordEditor(box) {
+      state.editingWordBox = box;
+      const holder = document.getElementById("inlineWordEditor");
+      if (!holder) return;
+      holder.classList.remove("hidden");
+      const inp = document.getElementById("inlineWordInput");
+      if (inp) {
+        inp.value = box.newText;
+        inp.focus();
+        inp.select();
+      }
+    }
+
+    window.commitInlineWordEdit = () => {
+      const box = state.editingWordBox;
+      const inp = document.getElementById("inlineWordInput");
+      if (!box || !inp) return;
+      const val = inp.value;
+      if (!state.annotations[state.editPageNum]) state.annotations[state.editPageNum] = [];
+
+      // If this exact word was already replaced before, update it in place
+      const existing = state.annotations[state.editPageNum].find(
+        a => a.type === "wordreplace" && Math.abs(a.x - box.x) < 0.005 && Math.abs(a.y - box.y) < 0.005
+      );
+      if (existing) {
+        existing.text = val;
+        existing.color = state.editColor;
+      } else {
+        state.annotations[state.editPageNum].push({
+          type: "wordreplace",
+          x: box.x,
+          y: box.y,
+          w: box.w,
+          h: box.h,
+          text: val,
+          fontSize: box.fontSize,
+          color: state.editColor,
+          bgColor: "#ffffff"
+        });
+      }
+      state.editingWordBox = null;
+      document.getElementById("inlineWordEditor")?.classList.add("hidden");
+      redrawAnnotationsOverlay();
+      notify("Updated PDF text");
+    };
+
+    window.cancelInlineWordEdit = () => {
+      state.editingWordBox = null;
+      document.getElementById("inlineWordEditor")?.classList.add("hidden");
+    };
+
     window.onAnnotDown = (e) => {
       const canvas = document.getElementById("pdfFgCanvas");
       if (!canvas) return;
       const pos = getCanvasRelPos(e, canvas);
       if (!state.annotations[state.editPageNum]) state.annotations[state.editPageNum] = [];
+
+      // Check if clicking on an existing signature to drag or resize it
+      const list = state.annotations[state.editPageNum];
+      for (let i = list.length - 1; i >= 0; i--) {
+        const a = list[i];
+        if (a.type === "signature") {
+          const nearCorner = Math.abs(pos.x - (a.x + a.w)) < 0.03 && Math.abs(pos.y - (a.y + a.h)) < 0.03;
+          const inside = pos.x >= a.x && pos.x <= a.x + a.w && pos.y >= a.y && pos.y <= a.y + a.h;
+          if (nearCorner || inside) {
+            state.selectedAnnotIdx = i;
+            isDrawing = true;
+            dragStart = pos;
+            draggingSigMode = nearCorner ? "resize" : "move";
+            dragOrigBox = { x: a.x, y: a.y, w: a.w, h: a.h };
+            redrawAnnotationsOverlay();
+            return;
+          }
+        }
+      }
+      state.selectedAnnotIdx = -1;
+
+      if (state.editTool === "editword") {
+        // First check if user clicked an already-edited word replacement box
+        const existingRep = list.find(
+          a => a.type === "wordreplace" && pos.x >= a.x - 0.01 && pos.x <= a.x + a.w + 0.02 && pos.y >= a.y - 0.01 && pos.y <= a.y + a.h + 0.01
+        );
+        if (existingRep) {
+          openInlineWordEditor({
+            x: existingRep.x,
+            y: existingRep.y,
+            w: existingRep.w,
+            h: existingRep.h,
+            origText: existingRep.text,
+            newText: existingRep.text,
+            fontSize: existingRep.fontSize
+          });
+          return;
+        }
+
+        // Otherwise match clicked word from PDF text layer
+        const words = state.detectedWords[state.editPageNum] || [];
+        const hit = words.find(
+          wd => pos.x >= wd.x - 0.008 && pos.x <= wd.x + wd.w + 0.008 && pos.y >= wd.y - 0.008 && pos.y <= wd.y + wd.h + 0.008
+        );
+        if (hit) {
+          openInlineWordEditor({
+            x: hit.x,
+            y: hit.y,
+            w: hit.w,
+            h: hit.h,
+            origText: hit.str,
+            newText: hit.str,
+            fontSize: hit.fontSize
+          });
+        } else {
+          notify("Tap directly on any highlighted word box on the page to edit it");
+        }
+        return;
+      }
 
       if (state.editTool === "text") {
         const txt = state.editTextInput.trim() || "TEXT";
@@ -543,6 +792,8 @@
 
       isDrawing = true;
       dragStart = pos;
+      draggingSigMode = null;
+
       if (state.editTool === "draw") {
         currentStroke = {
           type: "draw",
@@ -566,11 +817,26 @@
     };
 
     window.onAnnotMove = (e) => {
-      if (!isDrawing || !currentStroke) return;
+      if (!isDrawing) return;
       const canvas = document.getElementById("pdfFgCanvas");
       if (!canvas) return;
       const pos = getCanvasRelPos(e, canvas);
 
+      if (draggingSigMode && state.selectedAnnotIdx >= 0) {
+        const sig = state.annotations[state.editPageNum]?.[state.selectedAnnotIdx];
+        if (!sig) return;
+        if (draggingSigMode === "move") {
+          sig.x = Math.max(0, Math.min(1 - sig.w, dragOrigBox.x + (pos.x - dragStart.x)));
+          sig.y = Math.max(0, Math.min(1 - sig.h, dragOrigBox.y + (pos.y - dragStart.y)));
+        } else if (draggingSigMode === "resize") {
+          sig.w = Math.max(0.05, Math.min(1 - sig.x, dragOrigBox.w + (pos.x - dragStart.x)));
+          sig.h = Math.max(0.03, Math.min(1 - sig.y, dragOrigBox.h + (pos.y - dragStart.y)));
+        }
+        redrawAnnotationsOverlay();
+        return;
+      }
+
+      if (!currentStroke) return;
       if (currentStroke.type === "draw") {
         currentStroke.points.push(pos);
       } else {
@@ -586,12 +852,14 @@
       isDrawing = false;
       currentStroke = null;
       dragStart = null;
+      draggingSigMode = null;
     };
 
     window.undoAnnotation = () => {
       const list = state.annotations[state.editPageNum];
       if (list && list.length) {
         list.pop();
+        state.selectedAnnotIdx = -1;
         redrawAnnotationsOverlay();
       }
     };
@@ -620,8 +888,38 @@
       notify(`Stamped "${label}" on Page ${state.editPageNum}`);
     };
 
-    // Signature Pad
+    // ================= SIGNATURE MODAL (DRAW OR UPLOAD IMAGE) =================
     let sigDrawing = false;
+
+    window.openSignatureModal = () => {
+      state.sigModalOpen = true;
+      const modal = document.getElementById("sigModal");
+      if (modal) {
+        modal.classList.remove("hidden");
+        setTimeout(initSigPad, 20);
+      } else {
+        render();
+        setTimeout(() => { renderEditCanvas(); initSigPad(); }, 30);
+      }
+    };
+
+    window.closeSignatureModal = () => {
+      state.sigModalOpen = false;
+      const modal = document.getElementById("sigModal");
+      if (modal) modal.classList.add("hidden");
+    };
+
+    window.switchSigTab = (tab) => {
+      state.sigTab = tab;
+      document.getElementById("sigTabDrawBtn")?.classList.toggle("bg-indigo-600", tab === "draw");
+      document.getElementById("sigTabDrawBtn")?.classList.toggle("text-white", tab === "draw");
+      document.getElementById("sigTabUploadBtn")?.classList.toggle("bg-indigo-600", tab === "upload");
+      document.getElementById("sigTabUploadBtn")?.classList.toggle("text-white", tab === "upload");
+      document.getElementById("sigDrawPane")?.classList.toggle("hidden", tab !== "draw");
+      document.getElementById("sigUploadPane")?.classList.toggle("hidden", tab !== "upload");
+      if (tab === "draw") setTimeout(initSigPad, 20);
+    };
+
     window.initSigPad = () => {
       const c = document.getElementById("sigCanvas");
       if (!c) return;
@@ -655,50 +953,98 @@
 
     window.sigUp = () => { sigDrawing = false; };
 
-    window.placeSignatureOnPage = () => {
-      const c = document.getElementById("sigCanvas");
-      if (!c || !state.editDoc) return;
-      // Make white background transparent
-      const ctx = c.getContext("2d");
-      const imgData = ctx.getImageData(0, 0, c.width, c.height);
-      const d = imgData.data;
-      for (let i = 0; i < d.length; i += 4) {
-        if (d[i] > 240 && d[i + 1] > 240 && d[i + 2] > 240) d[i + 3] = 0;
-      }
-      ctx.putImageData(imgData, 0, 0);
-      const dataUrl = c.toDataURL("image/png");
-      const imgObj = new Image();
-      imgObj.onload = () => {
-        if (!state.annotations[state.editPageNum]) state.annotations[state.editPageNum] = [];
-        state.annotations[state.editPageNum].push({
-          type: "signature",
-          x: 0.58,
-          y: 0.78,
-          w: 0.28,
-          h: 0.11,
-          imgData: dataUrl,
-          _imgObj: imgObj
-        });
-        state.sigModalOpen = false;
-        render();
-        setTimeout(renderEditCanvas, 40);
-        notify("Signature placed at bottom-right of page");
+    window.handleSignatureImageUpload = (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        state.sigUploadedDataUrl = reader.result;
+        const preview = document.getElementById("sigUploadPreview");
+        if (preview) {
+          preview.src = state.sigUploadedDataUrl;
+          preview.classList.remove("hidden");
+        }
       };
-      imgObj.src = dataUrl;
+      reader.readAsDataURL(file);
+    };
+
+    function processImageTransparency(sourceDataUrl, stripWhiteBg) {
+      return new Promise((resolve) => {
+        const img = new Image();
+        img.onload = () => {
+          const c = document.createElement("canvas");
+          c.width = img.width;
+          c.height = img.height;
+          const ctx = c.getContext("2d");
+          ctx.drawImage(img, 0, 0);
+          if (stripWhiteBg) {
+            const imgData = ctx.getImageData(0, 0, c.width, c.height);
+            const d = imgData.data;
+            for (let i = 0; i < d.length; i += 4) {
+              if (d[i] > 235 && d[i + 1] > 235 && d[i + 2] > 235) {
+                d[i + 3] = 0;
+              }
+            }
+            ctx.putImageData(imgData, 0, 0);
+          }
+          const finalPng = c.toDataURL("image/png");
+          const outImg = new Image();
+          outImg.onload = () => resolve({ dataUrl: finalPng, imgObj: outImg, aspect: img.width / Math.max(1, img.height) });
+          outImg.src = finalPng;
+        };
+        img.src = sourceDataUrl;
+      });
+    }
+
+    window.placeSignatureOnPage = async () => {
+      if (!state.editDoc) return;
+      let rawUrl = "";
+      let stripBg = true;
+
+      if (state.sigTab === "upload") {
+        if (!state.sigUploadedDataUrl) return notify("Please select a signature image (PNG/JPG) first");
+        rawUrl = state.sigUploadedDataUrl;
+        stripBg = document.getElementById("sigStripBgCheck")?.checked ?? true;
+      } else {
+        const c = document.getElementById("sigCanvas");
+        if (!c) return;
+        rawUrl = c.toDataURL("image/png");
+        stripBg = true;
+      }
+
+      const { dataUrl, imgObj, aspect } = await processImageTransparency(rawUrl, stripBg);
+      const boxW = 0.26;
+      const boxH = Math.max(0.06, Math.min(0.22, (boxW / aspect) * 1.4));
+
+      if (!state.annotations[state.editPageNum]) state.annotations[state.editPageNum] = [];
+      state.annotations[state.editPageNum].push({
+        type: "signature",
+        x: 0.58,
+        y: 0.76,
+        w: boxW,
+        h: boxH,
+        imgData: dataUrl,
+        _imgObj: imgObj
+      });
+      state.selectedAnnotIdx = state.annotations[state.editPageNum].length - 1;
+      closeSignatureModal();
+      redrawAnnotationsOverlay();
+      notify("Signature inserted! Drag to move or drag bottom-right corner to resize.");
     };
 
     function hexToRgb(hex) {
       const m = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex || "#ef4444");
-      return m ? { r: parseInt(m[1], 16) / 255, g: parseInt(m[2], 16) / 255, b: parseInt(m[3], 16) / 255 } : { r: 0.9, g: 0.2, b: 0.2 };
+      return m ? { r: parseInt(m[1], 16) / 255, g: parseInt(m[2], 16) / 255, b: parseInt(m[3], 16) / 255 } : { r: 0.1, g: 0.1, b: 0.1 };
     }
 
     window.exportEditedPdf = async () => {
       if (!state.editDoc) return;
-      setBusy(true, "Baking annotations, watermarks & page numbers into PDF...");
+      setBusy(true, "Baking word edits, signatures & stamps into PDF...");
       try {
         const { PDFDocument, rgb, StandardFonts, degrees } = PDFLib;
         const pdfDoc = await PDFDocument.load(state.editDoc.bytes);
-        const font = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+        const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+        const fontReg = await pdfDoc.embedFont(StandardFonts.Helvetica);
         const pages = pdfDoc.getPages();
 
         for (let pIdx = 0; pIdx < pages.length; pIdx++) {
@@ -706,7 +1052,7 @@
           const { width, height } = page.getSize();
           const pageNum = pIdx + 1;
 
-          // 1. Watermark across all pages
+          // 1. Diagonal Watermark
           if (state.watermarkText.trim()) {
             const wm = state.watermarkText.trim();
             const wmSize = Math.max(28, Math.round(width / 11));
@@ -714,14 +1060,14 @@
               x: width * 0.16,
               y: height * 0.42,
               size: wmSize,
-              font,
+              font: fontBold,
               color: rgb(0.45, 0.45, 0.5),
               opacity: state.watermarkOpacity,
               rotate: degrees(35)
             });
           }
 
-          // 2. Page Numbers across all pages
+          // 2. Page Numbers
           if (state.addPageNumbers) {
             const label = `Page ${pageNum} of ${pages.length}`;
             const xPos = state.pageNumPosition === "bottom-center" ? width * 0.43 : width - 110;
@@ -729,23 +1075,38 @@
               x: xPos,
               y: 22,
               size: 10,
-              font,
+              font: fontBold,
               color: rgb(0.2, 0.2, 0.25)
             });
           }
 
-          // 3. Page Annotations
+          // 3. Page Annotations & Word Replacements
           const annots = state.annotations[pageNum] || [];
           for (const a of annots) {
             const c = hexToRgb(a.color);
             const pdfColor = rgb(c.r, c.g, c.b);
 
-            if (a.type === "text") {
+            if (a.type === "wordreplace") {
+              page.drawRectangle({
+                x: a.x * width - 2,
+                y: height - (a.y + a.h) * height - 2,
+                width: a.w * width + 4,
+                height: a.h * height + 3,
+                color: rgb(1, 1, 1)
+              });
+              page.drawText(a.text, {
+                x: a.x * width,
+                y: height - (a.y + a.h * 0.78) * height,
+                size: a.fontSize || 12,
+                font: fontReg,
+                color: pdfColor
+              });
+            } else if (a.type === "text") {
               page.drawText(a.text, {
                 x: a.x * width,
                 y: height - a.y * height,
                 size: a.fontSize || 16,
-                font,
+                font: fontBold,
                 color: pdfColor
               });
             } else if (a.type === "highlight") {
@@ -799,12 +1160,13 @@
 
         const outBytes = await pdfDoc.save();
         const base = state.editDoc.name.replace(/\.pdf$/i, "");
-        downloadBytes(outBytes, `${base}_annotated.pdf`);
-        notify("Exported annotated PDF!");
+        downloadBytes(outBytes, `${base}_edited.pdf`);
+        notify("Downloaded edited PDF!");
       } catch (err) {
         notify("Export error: " + err.message);
       } finally {
         setBusy(false);
+        setTimeout(renderEditCanvas, 30);
       }
     };
 
@@ -1085,8 +1447,8 @@
           <div class="space-y-4">
             <div class="bg-slate-900 border border-slate-800 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h2 class="text-sm font-extrabold text-white">Edit, Annotate, Stamp, Sign & Watermark PDF</h2>
-                <p class="text-xs text-slate-400">Add text callouts, freehand markup, highlights, whiteout redactions, signatures, stamps, watermarks & page numbers.</p>
+                <h2 class="text-sm font-extrabold text-white">Edit PDF Words, Insert Image/Drawn Signature, Stamp & Watermark</h2>
+                <p class="text-xs text-slate-400">Tap any word on the PDF to edit/replace it directly, insert a signature image (PNG/JPG), draw, whiteout, or stamp.</p>
               </div>
               <label class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold cursor-pointer">
                 📂 Open PDF to Edit
@@ -1100,39 +1462,49 @@
                   <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
                     <div class="flex flex-wrap items-center gap-1.5">
                       ${[
-                        ["text", "🔤 Text"],
+                        ["editword", "📝 Edit Words"],
+                        ["text", "➕ Add Text"],
                         ["draw", "✏️ Pen"],
                         ["highlight", "🖍 Highlight"],
                         ["rect", "⬜ Box"],
                         ["whiteout", "🩹 Whiteout"]
                       ].map(([id, lbl]) => `
-                        <button onclick="state.editTool='${id}'; render(); setTimeout(renderEditCanvas, 20);" class="px-2.5 py-1.5 rounded-lg text-xs font-bold ${state.editTool === id ? "bg-indigo-600 text-white" : "bg-slate-800 text-slate-300"}">${lbl}</button>
+                        <button data-edit-tool="${id}" onclick="setEditTool('${id}')" class="px-2.5 py-1.5 rounded-lg text-xs font-bold transition ${state.editTool === id ? "bg-indigo-600 text-white" : "bg-slate-800 text-slate-300 hover:bg-slate-700"}">${lbl}</button>
                       `).join("")}
-                      <button onclick="state.sigModalOpen=true; render(); setTimeout(initSigPad, 30);" class="px-2.5 py-1.5 rounded-lg text-xs font-bold bg-sky-600/20 text-sky-300 border border-sky-500/40">✍️ Sign</button>
+                      <button onclick="openSignatureModal()" class="px-2.5 py-1.5 rounded-lg text-xs font-bold bg-sky-600/20 text-sky-300 border border-sky-500/40 hover:bg-sky-600/30">✍️ Sign / Insert Image</button>
                     </div>
                     <div class="flex items-center gap-2">
-                      <input type="color" value="${state.editColor}" onchange="state.editColor=this.value" class="w-7 h-7 rounded bg-transparent border-0 cursor-pointer" />
+                      <input type="color" value="${state.editColor}" onchange="state.editColor=this.value" title="Text / Stroke Color" class="w-7 h-7 rounded bg-transparent border-0 cursor-pointer" />
                       <button onclick="undoAnnotation()" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold text-slate-200">↶ Undo</button>
                     </div>
                   </div>
 
-                  ${state.editTool === "text" ? `
-                    <div class="flex flex-wrap items-center gap-2 bg-slate-950 p-2 rounded-lg border border-slate-800 text-xs">
-                      <span class="text-slate-400 font-bold">Text to place (tap page):</span>
-                      <input type="text" value="${esc(state.editTextInput)}" oninput="state.editTextInput=this.value" class="flex-1 px-2.5 py-1 rounded bg-slate-900 border border-slate-700 text-white" />
-                      <input type="number" min="8" max="72" value="${state.editFontSize}" oninput="state.editFontSize=parseInt(this.value,10)||16" class="w-16 px-2 py-1 rounded bg-slate-900 border border-slate-700 text-white text-center" />
-                    </div>
-                  ` : ""}
-
-                  <div class="flex items-center justify-between text-xs bg-slate-950 px-3 py-2 rounded-lg border border-slate-800">
-                    <button ${state.editPageNum <= 1 ? "disabled" : ""} onclick="state.editPageNum--; render(); setTimeout(renderEditCanvas, 20);" class="px-2.5 py-1 rounded bg-slate-800 disabled:opacity-40 font-bold">◀ Prev</button>
-                    <span class="font-bold text-white">Page ${state.editPageNum} of ${eDoc.pageCount}</span>
-                    <button ${state.editPageNum >= eDoc.pageCount ? "disabled" : ""} onclick="state.editPageNum++; render(); setTimeout(renderEditCanvas, 20);" class="px-2.5 py-1 rounded bg-slate-800 disabled:opacity-40 font-bold">Next ▶</button>
+                  <div id="editWordHint" class="${state.editTool === "editword" ? "" : "hidden"} bg-indigo-950/40 border border-indigo-500/30 px-3 py-2 rounded-lg text-xs text-indigo-200">
+                    💡 <b>Edit Existing Words:</b> Tap any outlined word directly on the PDF page below to replace or modify its text.
                   </div>
 
-                  <div class="relative w-full overflow-x-auto bg-slate-950 rounded-xl border border-slate-800 flex justify-center p-2">
+                  <div id="inlineWordEditor" class="hidden bg-slate-950 border-2 border-indigo-500 p-2.5 rounded-xl flex flex-wrap items-center gap-2 text-xs shadow-lg">
+                    <span class="font-bold text-indigo-300">Edit Word:</span>
+                    <input id="inlineWordInput" type="text" onkeydown="if(event.key==='Enter'){event.preventDefault();commitInlineWordEdit();} if(event.key==='Escape'){cancelInlineWordEdit();}" class="flex-1 min-w-[160px] px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-white font-semibold" />
+                    <button type="button" onclick="commitInlineWordEdit()" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold">✓ Apply</button>
+                    <button type="button" onclick="cancelInlineWordEdit()" class="px-2.5 py-1.5 rounded-lg bg-slate-800 text-slate-300 font-bold">✕</button>
+                  </div>
+
+                  <div id="textToolBar" class="${state.editTool === "text" ? "" : "hidden"} flex flex-wrap items-center gap-2 bg-slate-950 p-2 rounded-lg border border-slate-800 text-xs">
+                    <span class="text-slate-400 font-bold">New text to place (tap page):</span>
+                    <input type="text" value="${esc(state.editTextInput)}" oninput="state.editTextInput=this.value" class="flex-1 px-2.5 py-1 rounded bg-slate-900 border border-slate-700 text-white" />
+                    <input type="number" min="8" max="72" value="${state.editFontSize}" oninput="state.editFontSize=parseInt(this.value,10)||16" class="w-16 px-2 py-1 rounded bg-slate-900 border border-slate-700 text-white text-center" />
+                  </div>
+
+                  <div class="flex items-center justify-between text-xs bg-slate-950 px-3 py-2 rounded-lg border border-slate-800">
+                    <button id="editPrevBtn" ${state.editPageNum <= 1 ? "disabled" : ""} onclick="changeEditPage(-1)" class="px-2.5 py-1 rounded bg-slate-800 disabled:opacity-40 font-bold">◀ Prev</button>
+                    <span id="editPageLabel" class="font-bold text-white">Page ${state.editPageNum} of ${eDoc.pageCount}</span>
+                    <button id="editNextBtn" ${state.editPageNum >= eDoc.pageCount ? "disabled" : ""} onclick="changeEditPage(1)" class="px-2.5 py-1 rounded bg-slate-800 disabled:opacity-40 font-bold">Next ▶</button>
+                  </div>
+
+                  <div id="canvasScrollHolder" class="relative w-full overflow-x-auto bg-slate-950 rounded-xl border border-slate-800 flex justify-center p-2">
                     <div class="relative inline-block shadow-2xl">
-                      <canvas id="pdfBgCanvas" class="block rounded"></canvas>
+                      <canvas id="pdfBgCanvas" class="block rounded bg-white"></canvas>
                       <canvas id="pdfFgCanvas"
                         onmousedown="onAnnotDown(event)"
                         onmousemove="onAnnotMove(event)"
@@ -1163,7 +1535,7 @@
                       <input type="text" placeholder="e.g. PRELIMINARY / CONFIDENTIAL" value="${esc(state.watermarkText)}" oninput="state.watermarkText=this.value" class="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white" />
                     </div>
                     <label class="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
-                      <input type="checkbox" ${state.addPageNumbers ? "checked" : ""} onchange="state.addPageNumbers=this.checked; render(); setTimeout(renderEditCanvas, 20);" class="rounded accent-indigo-500" />
+                      <input type="checkbox" ${state.addPageNumbers ? "checked" : ""} onchange="state.addPageNumbers=this.checked;" class="rounded accent-indigo-500" />
                       <span>Stamp "Page X of Y" footer on all pages</span>
                     </label>
                     <button onclick="exportEditedPdf()" class="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold shadow-lg">
@@ -1174,7 +1546,7 @@
               </div>
             ` : `
               <div class="p-10 text-center text-xs text-slate-500 bg-slate-900/50 border border-dashed border-slate-800 rounded-xl">
-                Open a PDF above to draw, add text, whiteout, sign, or stamp pages.
+                Open a PDF above to edit words on the page, insert a signature image, draw, whiteout, or stamp pages.
               </div>
             `}
           </div>
@@ -1245,7 +1617,7 @@
 
       document.getElementById("app").innerHTML = `
         <div class="min-h-screen flex flex-col">
-          ${state.toast ? `<div class="fixed top-4 left-1/2 -translate-x-1/2 z-50 bg-indigo-600 text-white text-xs font-bold px-4 py-2 rounded-full shadow-xl">${esc(state.toast)}</div>` : ""}
+          <div id="toastBanner" class="${state.toast ? "" : "hidden"} fixed top-4 left-1/2 -translate-x-1/2 z-50 bg-indigo-600 text-white text-xs font-bold px-4 py-2 rounded-full shadow-xl">${esc(state.toast)}</div>
           ${state.busy ? `
             <div class="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
               <div class="bg-slate-900 border border-slate-700 rounded-2xl px-6 py-4 text-center space-y-2">
@@ -1262,7 +1634,7 @@
                   <h1 class="font-extrabold text-base text-white tracking-tight">PDFForge Studio</h1>
                   <span class="text-[10px] px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-bold">100% Local & Private</span>
                 </div>
-                <p class="text-[11px] text-slate-400">Merge, Split, Reorder, Rotate, Annotate, Sign & Convert PDFs Offline</p>
+                <p class="text-[11px] text-slate-400">Merge, Split, Reorder, Rotate, Edit Words, Sign & Convert PDFs Offline</p>
               </div>
             </div>
           </header>
@@ -1283,24 +1655,47 @@
             ${bodyHtml}
           </main>
 
-          ${state.sigModalOpen ? `
-            <div class="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
-              <div class="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-4 space-y-3">
-                <div class="flex items-center justify-between">
-                  <h3 class="text-sm font-extrabold text-white">Draw Signature</h3>
-                  <button onclick="state.sigModalOpen=false; render();" class="text-slate-400 text-xs font-bold">✕</button>
-                </div>
+          <div id="sigModal" class="${state.sigModalOpen ? "" : "hidden"} fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+            <div class="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-4 space-y-3">
+              <div class="flex items-center justify-between">
+                <h3 class="text-sm font-extrabold text-white">Insert Signature / Stamp Image</h3>
+                <button onclick="closeSignatureModal()" class="text-slate-400 hover:text-white text-xs font-bold">✕</button>
+              </div>
+
+              <div class="grid grid-cols-2 gap-1.5 bg-slate-950 p-1 rounded-xl border border-slate-800">
+                <button id="sigTabDrawBtn" type="button" onclick="switchSigTab('draw')" class="py-1.5 rounded-lg text-xs font-bold ${state.sigTab === "draw" ? "bg-indigo-600 text-white" : "text-slate-400"}">✍️ Draw Signature</button>
+                <button id="sigTabUploadBtn" type="button" onclick="switchSigTab('upload')" class="py-1.5 rounded-lg text-xs font-bold ${state.sigTab === "upload" ? "bg-indigo-600 text-white" : "text-slate-400"}">🖼 Upload Image (PNG/JPG)</button>
+              </div>
+
+              <div id="sigDrawPane" class="${state.sigTab === "draw" ? "" : "hidden"} space-y-2">
                 <canvas id="sigCanvas" width="400" height="160"
                   onmousedown="sigDown(event)" onmousemove="sigMove(event)" onmouseup="sigUp()"
                   ontouchstart="sigDown(event)" ontouchmove="sigMove(event)" ontouchend="sigUp()"
                   class="annot-canvas w-full rounded-xl border border-slate-700 bg-white cursor-crosshair"></canvas>
-                <div class="flex justify-between gap-2">
-                  <button onclick="initSigPad()" class="px-3 py-2 rounded-lg bg-slate-800 text-xs font-bold text-slate-300">Clear</button>
-                  <button onclick="placeSignatureOnPage()" class="px-4 py-2 rounded-lg bg-indigo-600 text-white text-xs font-bold">Insert Signature</button>
+                <button type="button" onclick="initSigPad()" class="px-3 py-1.5 rounded-lg bg-slate-800 text-xs font-bold text-slate-300">Clear Pad</button>
+              </div>
+
+              <div id="sigUploadPane" class="${state.sigTab === "upload" ? "" : "hidden"} space-y-3">
+                <label class="flex flex-col items-center justify-center p-5 rounded-xl border-2 border-dashed border-indigo-500/40 bg-indigo-950/15 cursor-pointer text-center">
+                  <span class="text-xs font-bold text-indigo-300">📂 Choose Signature or Chop Image (PNG / JPG)</span>
+                  <span class="text-[11px] text-slate-400 mt-0.5">White background can be auto-removed for clean overlay</span>
+                  <input type="file" accept="image/png,image/jpeg,image/jpg,image/webp" class="hidden" onchange="handleSignatureImageUpload(event)" />
+                </label>
+                <div class="flex justify-center bg-slate-950 rounded-xl p-2 border border-slate-800">
+                  <img id="sigUploadPreview" src="${esc(state.sigUploadedDataUrl)}" class="${state.sigUploadedDataUrl ? "" : "hidden"} max-h-28 object-contain bg-white rounded p-1" />
                 </div>
+                <label class="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                  <input id="sigStripBgCheck" type="checkbox" checked class="rounded accent-indigo-500" />
+                  <span>Auto-remove white background (transparent overlay)</span>
+                </label>
+              </div>
+
+              <div class="flex justify-end gap-2 pt-1">
+                <button type="button" onclick="closeSignatureModal()" class="px-3 py-2 rounded-lg bg-slate-800 text-xs font-bold text-slate-300">Cancel</button>
+                <button type="button" onclick="placeSignatureOnPage()" class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold">✓ Insert onto Page</button>
               </div>
             </div>
-          ` : ""}
+          </div>
         </div>
       `;
     }
