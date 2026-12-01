@@ -61,8 +61,8 @@
       editStrokeWidth: 3,
       editTextInput: "APPROVED",
       annotations: {}, // { [pageNum]: [ ... ] }
-      detectedWords: {}, // { [pageNum]: [ { str, x, y, w, h, fontSize } ] }
-      editingWordBox: null, // { x, y, w, h, origText, newText, fontSize, color, bgColor }
+      detectedWords: {}, // { [pageNum]: [ { str, x, y, w, h, fontSize, isSerif, isBold, isItalic, bgColor } ] }
+      editingWordBox: null, // { x, y, w, h, origText, newText, fontSize, isSerif, isBold, isItalic, bgColor }
       selectedAnnotIdx: -1, // for dragging/resizing signature or text box
       watermarkText: "",
       watermarkOpacity: 0.25,
@@ -443,7 +443,7 @@
     window.loadEditPdf = async (e) => {
       const file = e.target.files?.[0];
       if (!file) return;
-      setBusy(true, "Loading PDF editor & scanning words...");
+      setBusy(true, "Loading PDF editor & scanning text blocks...");
       try {
         const { PDFDocument } = PDFLib;
         const bytes = new Uint8Array(await file.arrayBuffer());
@@ -466,22 +466,28 @@
     };
 
     window.setEditTool = (tool) => {
+      if (state.editingWordBox) commitInlineWordEdit();
       state.editTool = tool;
       state.editingWordBox = null;
-      // Update toolbar buttons without destroying the rendered canvas
       document.querySelectorAll("[data-edit-tool]").forEach(btn => {
         const active = btn.getAttribute("data-edit-tool") === tool;
         btn.className = `px-2.5 py-1.5 rounded-lg text-xs font-bold transition ${active ? "bg-indigo-600 text-white" : "bg-slate-800 text-slate-300 hover:bg-slate-700"}`;
       });
       const textBar = document.getElementById("textToolBar");
       const wordHint = document.getElementById("editWordHint");
+      const fgCanvas = document.getElementById("pdfFgCanvas");
       if (textBar) textBar.classList.toggle("hidden", tool !== "text");
       if (wordHint) wordHint.classList.toggle("hidden", tool !== "editword");
+      if (fgCanvas) {
+        fgCanvas.classList.toggle("cursor-text", tool === "editword");
+        fgCanvas.classList.toggle("cursor-crosshair", tool !== "editword");
+      }
       redrawAnnotationsOverlay();
     };
 
     window.changeEditPage = async (delta) => {
       if (!state.editDoc) return;
+      if (state.editingWordBox) commitInlineWordEdit();
       const next = state.editPageNum + delta;
       if (next < 1 || next > state.editDoc.pageCount) return;
       state.editPageNum = next;
@@ -537,19 +543,20 @@
 
         bgCanvas.getContext("2d").drawImage(offCanvas, 0, 0);
 
-        // Extract selectable/editable text items with bounding boxes, font style & sampled bg color
+        // Extract & merge adjacent text items on the same line into editable phrase/line blocks
         if (!state.detectedWords[state.editPageNum]) {
           const tc = await page.getTextContent();
           const styles = tc.styles || {};
-          const words = [];
+          const rawItems = [];
           tc.items.forEach(item => {
-            const s = (item.str || "").trim();
-            if (!s) return;
+            const s = item.str || "";
+            if (!s.trim()) return;
             const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
             const fontHeight = Math.hypot(tx[2], tx[3]) || 12;
-            const itemWidth = Math.max(18, (item.width || 40) * scale);
+            const itemWidth = Math.max(10, (item.width || 24) * scale);
             const left = tx[4];
-            const top = tx[5] - fontHeight * 0.85;
+            const baselineY = tx[5];
+            const top = baselineY - fontHeight * 0.85;
 
             const styleMeta = styles[item.fontName] || {};
             const fontKey = `${item.fontName || ""} ${styleMeta.fontFamily || ""}`.toLowerCase();
@@ -557,7 +564,6 @@
             const isBold = fontKey.includes("bold") || fontKey.includes("black") || fontKey.includes("heavy") || fontKey.includes("semibold");
             const isItalic = fontKey.includes("italic") || fontKey.includes("oblique");
 
-            // Sample background color just above/below the text box from the rendered page canvas
             let bgColor = "#ffffff";
             try {
               const sx = Math.max(0, Math.min(bgCanvas.width - 1, Math.round(left + Math.min(4, itemWidth * 0.25))));
@@ -568,12 +574,14 @@
               }
             } catch (_) {}
 
-            words.push({
-              str: item.str,
-              x: Math.max(0, left / viewport.width),
-              y: Math.max(0, top / viewport.height),
-              w: Math.min(1, itemWidth / viewport.width),
-              h: Math.min(1, (fontHeight * 1.18) / viewport.height),
+            rawItems.push({
+              str: s,
+              left,
+              right: left + itemWidth,
+              top,
+              bottom: top + fontHeight * 1.18,
+              baselineY,
+              fontHeight,
               fontSize: Math.max(8, Math.round(fontHeight / scale)),
               isSerif,
               isBold,
@@ -581,7 +589,48 @@
               bgColor
             });
           });
-          state.detectedWords[state.editPageNum] = words;
+
+          // Sort top-to-bottom, then left-to-right
+          rawItems.sort((a, b) => {
+            if (Math.abs(a.baselineY - b.baselineY) > Math.min(a.fontHeight, b.fontHeight) * 0.45) {
+              return a.baselineY - b.baselineY;
+            }
+            return a.left - b.left;
+          });
+
+          // Group contiguous words on the same line into phrase/line boxes (splitting only on wide column/tab gaps)
+          const mergedLines = [];
+          for (const it of rawItems) {
+            const prev = mergedLines[mergedLines.length - 1];
+            const sameLine = prev && Math.abs(it.baselineY - prev.baselineY) <= Math.max(prev.fontHeight, it.fontHeight) * 0.45;
+            const gap = prev ? (it.left - prev.right) : 9999;
+            const maxInlineGap = Math.max(prev ? prev.fontHeight * 1.65 : 18, 18);
+
+            if (sameLine && gap >= -6 && gap <= maxInlineGap) {
+              const needsSpace = gap > prev.fontHeight * 0.16 && !prev.str.endsWith(" ") && !it.str.startsWith(" ");
+              prev.str += (needsSpace ? " " : "") + it.str;
+              prev.right = Math.max(prev.right, it.right);
+              prev.top = Math.min(prev.top, it.top);
+              prev.bottom = Math.max(prev.bottom, it.bottom);
+              prev.fontHeight = Math.max(prev.fontHeight, it.fontHeight);
+              prev.fontSize = Math.max(prev.fontSize, it.fontSize);
+            } else {
+              mergedLines.push({ ...it });
+            }
+          }
+
+          state.detectedWords[state.editPageNum] = mergedLines.map(ln => ({
+            str: ln.str,
+            x: Math.max(0, ln.left / viewport.width),
+            y: Math.max(0, ln.top / viewport.height),
+            w: Math.min(1, Math.max(18, ln.right - ln.left) / viewport.width),
+            h: Math.min(1, (ln.bottom - ln.top) / viewport.height),
+            fontSize: ln.fontSize,
+            isSerif: ln.isSerif,
+            isBold: ln.isBold,
+            isItalic: ln.isItalic,
+            bgColor: ln.bgColor
+          }));
         }
 
         redrawAnnotationsOverlay();
@@ -610,15 +659,14 @@
       const H = fgCanvas.height;
       ctx.clearRect(0, 0, W, H);
 
-      // Show faint dashed guide boxes over existing PDF words when in "Edit Existing Text" mode
+      // Show dashed guide boxes over existing PDF text blocks when in "Edit Existing Text" mode
       if (state.editTool === "editword") {
         const words = state.detectedWords[state.editPageNum] || [];
         ctx.save();
-        ctx.strokeStyle = "rgba(99, 102, 241, 0.35)";
-        ctx.fillStyle = "rgba(99, 102, 241, 0.06)";
+        ctx.strokeStyle = "rgba(79, 70, 229, 0.55)";
+        ctx.setLineDash([3, 2]);
         ctx.lineWidth = 1;
         for (const wd of words) {
-          ctx.fillRect(wd.x * W, wd.y * H, wd.w * W, wd.h * H);
           ctx.strokeRect(wd.x * W, wd.y * H, wd.w * W, wd.h * H);
         }
         ctx.restore();
@@ -627,12 +675,17 @@
       const list = state.annotations[state.editPageNum] || [];
       list.forEach((a, idx) => {
         if (a.type === "wordreplace") {
-          // Cover original word cleanly using sampled page background & draw replacement in matching font style
-          ctx.fillStyle = a.bgColor || "#ffffff";
-          ctx.fillRect(a.x * W - 2, a.y * H - 1, a.w * W + 4, a.h * H + 3);
           ctx.font = buildCanvasFont(a, W);
+          const lines = String(a.text || "").split(/\r?\n/);
+          const lineH = (a.h * H) || 16;
+          const maxTextW = Math.max(a.w * W, ...lines.map(ln => ctx.measureText(ln).width));
+          const totalH = Math.max(a.h * H, lines.length * lineH);
+          ctx.fillStyle = a.bgColor || "#ffffff";
+          ctx.fillRect(a.x * W - 2, a.y * H - 1, maxTextW + 6, totalH + 3);
           ctx.fillStyle = a.color || "#0f172a";
-          ctx.fillText(a.text, a.x * W, (a.y + a.h * 0.78) * H);
+          lines.forEach((ln, li) => {
+            ctx.fillText(ln, a.x * W, (a.y * H) + (lineH * 0.78) + (li * lineH));
+          });
         } else if (a.type === "text") {
           ctx.font = `bold ${Math.round(a.fontSize * (W / 595))}px Helvetica, Arial, sans-serif`;
           ctx.fillStyle = a.color;
@@ -669,7 +722,6 @@
             ctx.setLineDash([4, 3]);
             ctx.strokeRect(a.x * W, a.y * H, a.w * W, a.h * H);
             ctx.setLineDash([]);
-            // Bottom-right resize handle
             ctx.fillStyle = "#6366f1";
             ctx.fillRect((a.x + a.w) * W - 6, (a.y + a.h) * H - 6, 12, 12);
           }
@@ -695,25 +747,48 @@
 
     function openInlineWordEditor(box) {
       state.editingWordBox = box;
-      const holder = document.getElementById("inlineWordEditor");
-      if (!holder) return;
-      holder.classList.remove("hidden");
-      const inp = document.getElementById("inlineWordInput");
-      if (inp) {
-        inp.value = box.newText;
-        inp.focus();
-        inp.select();
-      }
+      const fgCanvas = document.getElementById("pdfFgCanvas");
+      const ta = document.getElementById("onPageWordEditor");
+      if (!fgCanvas || !ta) return;
+
+      const W = fgCanvas.width;
+      const H = fgCanvas.height;
+      const pxFontSize = Math.max(9, Math.round((box.fontSize || 12) * (W / 595)));
+      const boxLeft = Math.max(0, box.x * W - 3);
+      const boxTop = Math.max(0, box.y * H - 2);
+      const boxWidth = Math.min(W - boxLeft, Math.max(90, box.w * W + 24));
+      const boxHeight = Math.max(pxFontSize * 1.45, box.h * H + 6);
+
+      ta.style.left = `${boxLeft}px`;
+      ta.style.top = `${boxTop}px`;
+      ta.style.width = `${boxWidth}px`;
+      ta.style.minHeight = `${boxHeight}px`;
+      ta.style.height = `${boxHeight}px`;
+      ta.style.fontFamily = box.isSerif ? '"Times New Roman", Times, Georgia, serif' : 'Helvetica, Arial, sans-serif';
+      ta.style.fontSize = `${pxFontSize}px`;
+      ta.style.fontWeight = box.isBold ? "bold" : "normal";
+      ta.style.fontStyle = box.isItalic ? "italic" : "normal";
+      ta.style.color = state.editColor || "#0f172a";
+      ta.style.backgroundColor = box.bgColor || "#ffffff";
+
+      ta.value = box.newText;
+      ta.classList.remove("hidden");
+      setTimeout(() => {
+        ta.focus();
+        ta.setSelectionRange(ta.value.length, ta.value.length);
+      }, 10);
     }
 
     window.commitInlineWordEdit = () => {
       const box = state.editingWordBox;
-      const inp = document.getElementById("inlineWordInput");
-      if (!box || !inp) return;
-      const val = inp.value;
+      const ta = document.getElementById("onPageWordEditor");
+      if (!box || !ta) return;
+      state.editingWordBox = null;
+      ta.classList.add("hidden");
+
+      const val = ta.value;
       if (!state.annotations[state.editPageNum]) state.annotations[state.editPageNum] = [];
 
-      // If this exact word was already replaced before, update it in place
       const existing = state.annotations[state.editPageNum].find(
         a => a.type === "wordreplace" && Math.abs(a.x - box.x) < 0.005 && Math.abs(a.y - box.y) < 0.005
       );
@@ -740,15 +815,13 @@
           bgColor: box.bgColor || "#ffffff"
         });
       }
-      state.editingWordBox = null;
-      document.getElementById("inlineWordEditor")?.classList.add("hidden");
       redrawAnnotationsOverlay();
       notify("Updated PDF text");
     };
 
     window.cancelInlineWordEdit = () => {
       state.editingWordBox = null;
-      document.getElementById("inlineWordEditor")?.classList.add("hidden");
+      document.getElementById("onPageWordEditor")?.classList.add("hidden");
     };
 
     window.onAnnotDown = (e) => {
@@ -778,7 +851,7 @@
       state.selectedAnnotIdx = -1;
 
       if (state.editTool === "editword") {
-        // First check if user clicked an already-edited word replacement box
+        // First check if user clicked an already-edited text replacement box
         const existingRep = list.find(
           a => a.type === "wordreplace" && pos.x >= a.x - 0.01 && pos.x <= a.x + a.w + 0.02 && pos.y >= a.y - 0.01 && pos.y <= a.y + a.h + 0.01
         );
@@ -799,7 +872,7 @@
           return;
         }
 
-        // Otherwise match clicked word from PDF text layer
+        // Otherwise match clicked line/phrase box from PDF text layer
         const words = state.detectedWords[state.editPageNum] || [];
         const hit = words.find(
           wd => pos.x >= wd.x - 0.008 && pos.x <= wd.x + wd.w + 0.008 && pos.y >= wd.y - 0.008 && pos.y <= wd.y + wd.h + 0.008
@@ -819,7 +892,7 @@
             bgColor: hit.bgColor
           });
         } else {
-          notify("Tap directly on any highlighted word box on the page to edit it");
+          notify("Click inside any dashed text box on the page to edit inline");
         }
         return;
       }
@@ -1087,6 +1160,7 @@
 
     window.exportEditedPdf = async () => {
       if (!state.editDoc) return;
+      if (state.editingWordBox) commitInlineWordEdit();
       setBusy(true, "Baking word edits, signatures & stamps into PDF...");
       try {
         const { PDFDocument, rgb, StandardFonts, degrees } = PDFLib;
@@ -1148,19 +1222,27 @@
                     return rgb(nums[0] ?? 1, nums[1] ?? 1, nums[2] ?? 1);
                   })()
                 : rgb(1, 1, 1);
+
+              const lines = String(a.text || "").split(/\r?\n/);
+              const fSize = a.fontSize || 12;
+              const lineStep = Math.max(a.h * height, fSize * 1.2);
+              const maxPdfW = Math.max(a.w * width, ...lines.map(ln => chosenFont.widthOfTextAtSize(ln, fSize)));
+              const totalPdfH = Math.max(a.h * height, lines.length * lineStep);
               page.drawRectangle({
                 x: a.x * width - 2,
-                y: height - (a.y + a.h) * height - 2,
-                width: a.w * width + 4,
-                height: a.h * height + 3,
+                y: height - (a.y * height) - totalPdfH - 2,
+                width: maxPdfW + 6,
+                height: totalPdfH + 4,
                 color: bgRgb
               });
-              page.drawText(a.text, {
-                x: a.x * width,
-                y: height - (a.y + a.h * 0.78) * height,
-                size: a.fontSize || 12,
-                font: chosenFont,
-                color: pdfColor
+              lines.forEach((ln, li) => {
+                page.drawText(ln, {
+                  x: a.x * width,
+                  y: height - (a.y * height) - (lineStep * 0.78) - (li * lineStep),
+                  size: fSize,
+                  font: chosenFont,
+                  color: pdfColor
+                });
               });
             } else if (a.type === "text") {
               page.drawText(a.text, {
@@ -1508,8 +1590,8 @@
           <div class="space-y-4">
             <div class="bg-slate-900 border border-slate-800 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h2 class="text-sm font-extrabold text-white">Edit PDF Words, Insert Image/Drawn Signature, Stamp & Watermark</h2>
-                <p class="text-xs text-slate-400">Tap any word on the PDF to edit/replace it directly, insert a signature image (PNG/JPG), draw, whiteout, or stamp.</p>
+                <h2 class="text-sm font-extrabold text-white">Edit PDF Text Inline, Insert Image/Drawn Signature, Stamp & Watermark</h2>
+                <p class="text-xs text-slate-400">Click any dashed text box directly on the PDF page to edit text inline, insert a signature image (PNG/JPG), draw, whiteout, or stamp.</p>
               </div>
               <label class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold cursor-pointer">
                 📂 Open PDF to Edit
@@ -1541,14 +1623,7 @@
                   </div>
 
                   <div id="editWordHint" class="${state.editTool === "editword" ? "" : "hidden"} bg-indigo-950/40 border border-indigo-500/30 px-3 py-2 rounded-lg text-xs text-indigo-200">
-                    💡 <b>Edit Existing Words:</b> Tap any outlined word directly on the PDF page below to replace or modify its text.
-                  </div>
-
-                  <div id="inlineWordEditor" class="hidden bg-slate-950 border-2 border-indigo-500 p-2.5 rounded-xl flex flex-wrap items-center gap-2 text-xs shadow-lg">
-                    <span class="font-bold text-indigo-300">Edit Word:</span>
-                    <input id="inlineWordInput" type="text" onkeydown="if(event.key==='Enter'){event.preventDefault();commitInlineWordEdit();} if(event.key==='Escape'){cancelInlineWordEdit();}" class="flex-1 min-w-[160px] px-2.5 py-1.5 rounded bg-slate-900 border border-slate-700 text-white font-semibold" />
-                    <button type="button" onclick="commitInlineWordEdit()" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold">✓ Apply</button>
-                    <button type="button" onclick="cancelInlineWordEdit()" class="px-2.5 py-1.5 rounded-lg bg-slate-800 text-slate-300 font-bold">✕</button>
+                    💡 <b>Edit Existing Text:</b> Click any dashed text block directly on the PDF page below to type and edit inline (press <b>Enter</b> to apply, <b>Shift+Enter</b> for new line).
                   </div>
 
                   <div id="textToolBar" class="${state.editTool === "text" ? "" : "hidden"} flex flex-wrap items-center gap-2 bg-slate-950 p-2 rounded-lg border border-slate-800 text-xs">
@@ -1564,7 +1639,7 @@
                   </div>
 
                   <div id="canvasScrollHolder" class="relative w-full overflow-x-auto bg-slate-950 rounded-xl border border-slate-800 flex justify-center p-2">
-                    <div class="relative inline-block shadow-2xl">
+                    <div id="pdfPageStage" class="relative inline-block shadow-2xl">
                       <canvas id="pdfBgCanvas" class="block rounded bg-white"></canvas>
                       <canvas id="pdfFgCanvas"
                         onmousedown="onAnnotDown(event)"
@@ -1573,7 +1648,12 @@
                         ontouchstart="onAnnotDown(event)"
                         ontouchmove="onAnnotMove(event)"
                         ontouchend="onAnnotUp()"
-                        class="annot-canvas absolute inset-0 cursor-crosshair"></canvas>
+                        class="annot-canvas absolute inset-0 cursor-text"></canvas>
+                      <textarea id="onPageWordEditor"
+                        onblur="commitInlineWordEdit()"
+                        onkeydown="if(event.key==='Enter' && !event.shiftKey){event.preventDefault();commitInlineWordEdit();} if(event.key==='Escape'){cancelInlineWordEdit();}"
+                        class="hidden absolute z-20 resize-none outline-none border-2 border-indigo-600 shadow-md p-0.5 leading-tight overflow-hidden"
+                        spellcheck="false"></textarea>
                     </div>
                   </div>
                 </div>
@@ -1607,7 +1687,7 @@
               </div>
             ` : `
               <div class="p-10 text-center text-xs text-slate-500 bg-slate-900/50 border border-dashed border-slate-800 rounded-xl">
-                Open a PDF above to edit words on the page, insert a signature image, draw, whiteout, or stamp pages.
+                Open a PDF above to edit text inline on the page, insert a signature image, draw, whiteout, or stamp pages.
               </div>
             `}
           </div>
