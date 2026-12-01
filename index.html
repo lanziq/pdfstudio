@@ -537,9 +537,10 @@
 
         bgCanvas.getContext("2d").drawImage(offCanvas, 0, 0);
 
-        // Extract selectable/editable text items with bounding boxes for this page
+        // Extract selectable/editable text items with bounding boxes, font style & sampled bg color
         if (!state.detectedWords[state.editPageNum]) {
           const tc = await page.getTextContent();
+          const styles = tc.styles || {};
           const words = [];
           tc.items.forEach(item => {
             const s = (item.str || "").trim();
@@ -549,13 +550,35 @@
             const itemWidth = Math.max(18, (item.width || 40) * scale);
             const left = tx[4];
             const top = tx[5] - fontHeight * 0.85;
+
+            const styleMeta = styles[item.fontName] || {};
+            const fontKey = `${item.fontName || ""} ${styleMeta.fontFamily || ""}`.toLowerCase();
+            const isSerif = fontKey.includes("times") || fontKey.includes("serif") || fontKey.includes("georgia") || fontKey.includes("garamond") || fontKey.includes("palatino") || fontKey.includes("cambria") || fontKey.includes("cmr");
+            const isBold = fontKey.includes("bold") || fontKey.includes("black") || fontKey.includes("heavy") || fontKey.includes("semibold");
+            const isItalic = fontKey.includes("italic") || fontKey.includes("oblique");
+
+            // Sample background color just above/below the text box from the rendered page canvas
+            let bgColor = "#ffffff";
+            try {
+              const sx = Math.max(0, Math.min(bgCanvas.width - 1, Math.round(left + Math.min(4, itemWidth * 0.25))));
+              const sy = Math.max(0, Math.min(bgCanvas.height - 1, Math.round(top - 2)));
+              const px = bgCanvas.getContext("2d").getImageData(sx, sy, 1, 1).data;
+              if (px[3] > 200) {
+                bgColor = `rgb(${px[0]}, ${px[1]}, ${px[2]})`;
+              }
+            } catch (_) {}
+
             words.push({
               str: item.str,
               x: Math.max(0, left / viewport.width),
               y: Math.max(0, top / viewport.height),
               w: Math.min(1, itemWidth / viewport.width),
               h: Math.min(1, (fontHeight * 1.18) / viewport.height),
-              fontSize: Math.max(8, Math.round(fontHeight / scale))
+              fontSize: Math.max(8, Math.round(fontHeight / scale)),
+              isSerif,
+              isBold,
+              isItalic,
+              bgColor
             });
           });
           state.detectedWords[state.editPageNum] = words;
@@ -567,6 +590,16 @@
           console.error(err);
         }
       }
+    }
+
+    function buildCanvasFont(a, canvasWidth) {
+      const pxSize = Math.max(8, Math.round((a.fontSize || 12) * (canvasWidth / 595)));
+      const weight = a.isBold || a.bold ? "bold " : "";
+      const italic = a.isItalic ? "italic " : "";
+      const family = a.isSerif
+        ? '"Times New Roman", Times, Georgia, serif'
+        : 'Helvetica, Arial, sans-serif';
+      return `${italic}${weight}${pxSize}px ${family}`;
     }
 
     function redrawAnnotationsOverlay() {
@@ -594,10 +627,10 @@
       const list = state.annotations[state.editPageNum] || [];
       list.forEach((a, idx) => {
         if (a.type === "wordreplace") {
-          // Cover original word cleanly and draw replacement text
+          // Cover original word cleanly using sampled page background & draw replacement in matching font style
           ctx.fillStyle = a.bgColor || "#ffffff";
           ctx.fillRect(a.x * W - 2, a.y * H - 1, a.w * W + 4, a.h * H + 3);
-          ctx.font = `${a.bold ? "bold " : ""}${Math.round(a.fontSize * (W / 595))}px Helvetica, Arial, sans-serif`;
+          ctx.font = buildCanvasFont(a, W);
           ctx.fillStyle = a.color || "#0f172a";
           ctx.fillText(a.text, a.x * W, (a.y + a.h * 0.78) * H);
         } else if (a.type === "text") {
@@ -687,6 +720,10 @@
       if (existing) {
         existing.text = val;
         existing.color = state.editColor;
+        if (box.isSerif !== undefined) existing.isSerif = box.isSerif;
+        if (box.isBold !== undefined) existing.isBold = box.isBold;
+        if (box.isItalic !== undefined) existing.isItalic = box.isItalic;
+        if (box.bgColor) existing.bgColor = box.bgColor;
       } else {
         state.annotations[state.editPageNum].push({
           type: "wordreplace",
@@ -696,8 +733,11 @@
           h: box.h,
           text: val,
           fontSize: box.fontSize,
+          isSerif: !!box.isSerif,
+          isBold: !!box.isBold,
+          isItalic: !!box.isItalic,
           color: state.editColor,
-          bgColor: "#ffffff"
+          bgColor: box.bgColor || "#ffffff"
         });
       }
       state.editingWordBox = null;
@@ -750,7 +790,11 @@
             h: existingRep.h,
             origText: existingRep.text,
             newText: existingRep.text,
-            fontSize: existingRep.fontSize
+            fontSize: existingRep.fontSize,
+            isSerif: existingRep.isSerif,
+            isBold: existingRep.isBold,
+            isItalic: existingRep.isItalic,
+            bgColor: existingRep.bgColor
           });
           return;
         }
@@ -768,7 +812,11 @@
             h: hit.h,
             origText: hit.str,
             newText: hit.str,
-            fontSize: hit.fontSize
+            fontSize: hit.fontSize,
+            isSerif: hit.isSerif,
+            isBold: hit.isBold,
+            isItalic: hit.isItalic,
+            bgColor: hit.bgColor
           });
         } else {
           notify("Tap directly on any highlighted word box on the page to edit it");
@@ -1087,18 +1135,31 @@
             const pdfColor = rgb(c.r, c.g, c.b);
 
             if (a.type === "wordreplace") {
+              const chosenFont = a.isSerif
+                ? (a.isBold
+                    ? await pdfDoc.embedFont(StandardFonts.TimesRomanBold)
+                    : a.isItalic
+                      ? await pdfDoc.embedFont(StandardFonts.TimesRomanItalic)
+                      : await pdfDoc.embedFont(StandardFonts.TimesRoman))
+                : (a.isBold ? fontBold : fontReg);
+              const bgRgb = a.bgColor && a.bgColor.startsWith("rgb(")
+                ? (() => {
+                    const nums = a.bgColor.slice(4, -1).split(",").map(n => parseInt(n.trim(), 10) / 255);
+                    return rgb(nums[0] ?? 1, nums[1] ?? 1, nums[2] ?? 1);
+                  })()
+                : rgb(1, 1, 1);
               page.drawRectangle({
                 x: a.x * width - 2,
                 y: height - (a.y + a.h) * height - 2,
                 width: a.w * width + 4,
                 height: a.h * height + 3,
-                color: rgb(1, 1, 1)
+                color: bgRgb
               });
               page.drawText(a.text, {
                 x: a.x * width,
                 y: height - (a.y + a.h * 0.78) * height,
                 size: a.fontSize || 12,
-                font: fontReg,
+                font: chosenFont,
                 color: pdfColor
               });
             } else if (a.type === "text") {
